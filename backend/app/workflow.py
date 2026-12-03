@@ -1,0 +1,221 @@
+"""Durable analysis queue with a LangGraph checkpoint per project."""
+from contextlib import contextmanager
+from threading import Event, Thread
+from typing import TypedDict
+
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+from psycopg import Connection
+from sqlalchemy import select, text
+
+from .analysis import GatewayError, execution_control
+from .governance import ExecutionControl, input_matches, settle
+from .models import AIExecutionPlan
+from uuid import UUID
+from .models import RequirementArtifact
+from .projects import find_project
+from .review import append, get_record, latest, versions
+from .sources import active_sources
+
+
+class State(TypedDict, total=False):
+    run_id: str
+    sections: list[dict]
+    tables: list[dict]
+    context: dict
+    result: list[dict]
+    calls: list[dict]
+    error: str
+    baseline_id: str
+    plan_id: str
+
+
+def graph_for(gateway, checkpointer, sessions=None):
+    def analyze(state):
+        token = None
+        try:
+            plan_id = state.get("plan_id")
+            if not plan_id or sessions is None:
+                raise GatewayError("Analysis requires an authorized execution plan", [])
+            control = ExecutionControl(sessions, plan_id)
+            if control.plan.get("cache_source"):
+                with sessions() as db:
+                    cached = db.get(AIExecutionPlan, UUID(control.plan["cache_source"]))
+                    return {"result": cached.result["findings"], "calls": [], "error": ""}
+            token = execution_control.set(control)
+            result, calls = gateway.analyze(state["sections"], state["tables"], state["context"])
+            return {"result": result, "calls": calls, "error": ""}
+        except GatewayError as error:
+            return {"result": [], "calls": error.calls, "error": str(error)}
+        finally:
+            if token is not None:
+                execution_control.reset(token)
+
+    def human_review(state):
+        return {"baseline_id": interrupt({"run_id": state["run_id"], "state": "HUMAN_REVIEW_PENDING"})}
+
+    graph = StateGraph(State)
+    graph.add_node("analyze", analyze)
+    graph.add_node("human_review", human_review)
+    graph.add_edge(START, "analyze")
+    graph.add_conditional_edges("analyze", lambda state: END if state["error"] else "human_review")
+    graph.add_edge("human_review", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+def publish(db, run, output, project_row):
+    from uuid import UUID
+
+    project = run.project_id
+    prior_rows = latest(db, project, "requirement")
+    target = run.payload["request"].get("requirement_id")
+    successful = not output["error"] and (not target or len(output["result"]) == 1)
+    error = output["error"] or ("" if successful else "Single requirement analysis must return one finding")
+    if run.payload["inputs"] != versions(active_sources(db, project)):
+        successful = False
+        error = "Analysis inputs changed while the model was running"
+    plan = db.get(AIExecutionPlan, UUID(run.payload["plan_id"])) if run.payload.get("plan_id") else None
+    if successful and plan and not input_matches(db, project_row, plan.payload):
+        successful = False
+        error = "Execution plan changed before publication"
+    if project_row.deleted_at:
+        successful = False
+        error = "Project deleted before publication"
+    if successful:
+        matched = set()
+        for finding in output["result"]:
+            prior = next((row for row in prior_rows if str(row.artifact_id) == target
+                          or (not target and row.artifact_id not in matched
+                              and row.payload["source_reference"].rsplit(":", 2)[0] == finding["source_reference"].rsplit(":", 2)[0]
+                              and row.payload["title"].casefold() == finding["title"].casefold())), None)
+            if prior:
+                matched.add(prior.artifact_id)
+                if prior.payload.get("finding") == finding and prior.payload["inputs"] == run.payload["inputs"]:
+                    continue
+            payload = {
+                **(prior.payload if prior else {}),
+                **finding, "finding": finding,
+                "inputs": run.payload["inputs"], "review_status": "PENDING_REVIEW",
+                "document_id": str(UUID(finding["source_reference"].split(":")[0])),
+            }
+            if prior and prior.payload.get("reviewer"):
+                payload["acceptance_criteria"] = prior.payload["acceptance_criteria"]
+            record = append(db, project, "requirement", payload, prior)
+            for question in dict.fromkeys(finding["open_questions"]):
+                if not question.strip():
+                    continue
+                existing = next((row for row in latest(db, project, "question")
+                                 if row.payload["requirement_id"] == str(record.artifact_id)
+                                 and row.payload["question"] == question), None)
+                if existing is None:
+                    append(db, project, "question", {
+                        "requirement_id": str(record.artifact_id), "question": question,
+                        "reason": finding["evidence_status"], "business_impact": finding["ai_interpretation"],
+                        "suggested_options": [], "risk_level": finding["risk_level"],
+                        "blocking": finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT",
+                        "owner": "", "answer": "", "resolution_status": "OPEN",
+                    })
+    if plan:
+        status = "FAILED" if not successful else "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS"
+        settle(db, run.payload["plan_id"], {**output, "error": error}, status)
+    if successful:
+        append(db, project, "run", {**run.payload, "state": "ANALYSIS_COMPLETED",
+                                      "calls": output["calls"]}, run)
+        db.flush()
+        run = get_record(db, project, "run", run.artifact_id)
+    append(db, project, "run", {**run.payload, "state": "HUMAN_REVIEW_PENDING" if successful else "FAILED",
+                                 "calls": output["calls"], "error": error}, run)
+
+
+def process(sessions, graph):
+    with sessions() as db:
+        ids = db.scalars(select(RequirementArtifact.project_id).where(
+            RequirementArtifact.kind == "run").distinct()).all()
+    for project_id in ids:
+        engine = sessions.kw["bind"]
+        with engine.connect() as lease:
+            if engine.dialect.name == "postgresql" and not lease.scalar(
+                text("SELECT pg_try_advisory_lock(hashtextextended(:key, 2026))"), {"key": str(project_id)}
+            ):
+                continue
+            try:
+                process_project(sessions, graph, project_id)
+            finally:
+                if engine.dialect.name == "postgresql":
+                    lease.execute(text("SELECT pg_advisory_unlock(hashtextextended(:key, 2026))"),
+                                  {"key": str(project_id)})
+
+
+def process_project(sessions, graph, project_id):
+    from fastapi import HTTPException
+
+    config = {"configurable": {"thread_id": str(project_id)}, "recursion_limit": 8}
+    with sessions.begin() as db:
+        try:
+            project_row = find_project(db, project_id, lock=True, include_deleted=True)
+        except HTTPException:
+            return
+        run = next((row for row in latest(db, project_id, "run")
+                    if row.payload["state"] in {"QUEUED", "ANALYSIS_RUNNING"}), None)
+        if project_row.deleted_at:
+            if run:
+                publish(db, run, {"result": [], "calls": [], "error": "Project deleted"}, project_row)
+            return
+        baseline = max(latest(db, project_id, "baseline"), key=lambda row: row.created_at, default=None)
+        if run and run.payload["state"] == "QUEUED":
+            run = append(db, project_id, "run", {**run.payload, "state": "ANALYSIS_RUNNING"}, run)
+    checkpoint = graph.get_state(config)
+    if run is None:
+        if baseline and checkpoint.next == ("human_review",) and checkpoint.values.get("run_id") in baseline.payload["run_ids"]:
+            graph.invoke(Command(resume=str(baseline.artifact_id)), config)
+        return
+    run_id = str(run.artifact_id)
+    if checkpoint.values.get("run_id") != run_id:
+        output = graph.invoke({"run_id": run_id, "plan_id": run.payload.get("plan_id"), **run.payload["graph_input"]}, config)
+    elif "analyze" in checkpoint.next or (checkpoint.next and not checkpoint.tasks[0].interrupts):
+        output = graph.invoke(None, config)
+    else:
+        output = checkpoint.values
+    with sessions.begin() as db:
+        try:
+            project_row = find_project(db, project_id, lock=True, include_deleted=True)
+        except HTTPException:
+            return
+        publish(db, run, output, project_row)
+
+
+@contextmanager
+def checkpoint_store(sessions):
+    engine = sessions.kw["bind"]
+    if engine.dialect.name != "postgresql":
+        yield InMemorySaver()
+        return
+    params = engine.dialect.create_connect_args(engine.url)[1]
+    with Connection.connect(**params, autocommit=True) as connection:
+        store = PostgresSaver(connection)
+        store.setup()
+        yield store
+
+
+def start_worker(sessions, gateway, stop: Event):
+    import logging
+
+    logger = logging.getLogger("uvicorn.error")
+
+    def run():
+        while not stop.is_set():
+            try:
+                with checkpoint_store(sessions) as store:
+                    graph = graph_for(gateway, store, sessions)
+                    while not stop.is_set():
+                        process(sessions, graph)
+                        stop.wait(1)
+            except Exception as error:
+                logger.error("Analysis worker failure: %s", type(error).__name__)
+                stop.wait(5)
+
+    worker = Thread(target=run, daemon=True, name="analysis-worker")
+    worker.start()
+    return worker

@@ -1,0 +1,30 @@
+{
+  "document": "phase2-requirements.md",
+  "metadata": "mysql-schema.sql",
+  "candidate_requirements": [
+    "One row per user per business day",
+    "Count successful sales and exclude pending and cancelled events",
+    "Sum gross sales and refund amounts and derive net",
+    "Incrementally load newly ingested events",
+    "Repeated runs are idempotent",
+    "Deduplicate using event identity",
+    "Reconcile daily counts and monetary totals"
+  ],
+  "expected_questions": [
+    "What timezone determines the report day?",
+    "Does creation or payment completion determine the report day?",
+    "Are refunds assigned to the original sale day or the refund day?",
+    "How do refunds link to their original sales?",
+    "How should late historical corrections be detected and recomputed?",
+    "Where do source transaction status and success semantics come from?",
+    "How is net amount exposed when the target lacks a net amount column?"
+  ],
+  "known_gaps": [
+    "transactions.status",
+    "transactions.created_at",
+    "transactions.paid_at",
+    "transactions.original_transaction_id",
+    "user_daily_trade.net_amount"
+  ],
+  "review_status": "reference assertions derived from demo text and DDL; awaiting human sign-off"
+}

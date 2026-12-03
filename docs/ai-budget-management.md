@@ -1,0 +1,7 @@
+# AI budget management
+
+Default project and requirements stage limits are USD 1.00, with a USD 0.10 request limit, 100 requests, one permitted retry and an 80% warning threshold. Operators can set a project amount at creation and edit limits in AI Usage & Cost. Global defaults are in Settings. A project without its own budget override follows current global defaults.
+
+A project row lock serializes confirmation and budget edits. Active plans reserve conservative input cost plus full output cap multiplied by maximum attempts. The plan stores the immutable rate version used for settlement. A cache hit reserves zero. The request, stage and project limits all apply. On rejection, change the budget explicitly or reduce the request, then obtain a fresh estimate and confirm again. Editing the budget alone does not start a provider call. A completed plan releases unused reservation. Chargeable observed usage is recorded at exact Decimal precision. Uncertain attempts retain their per-attempt conservative estimate as a hold.
+
+The hard control caps local authorization and reserves against a heuristic. Providers can charge above the estimate, and no remote billing guarantee is implied. Unknown charges require invoice reconciliation. A reconciliation editor and multi-tenant administrator roles are outside the local MVP. Historical rates and attempt events remain available after price updates. Workflow checkpoint versions are never added together to compute usage.

@@ -1,0 +1,67 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: copilot
+      POSTGRES_DB: copilot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-copilot_local}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "copilot", "-d", "copilot"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  mysql-test:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: copilot_test
+      MYSQL_USER: copilot_test
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-copilot_test}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-copilot_test_root}
+    command: ["--local-infile=OFF"]
+    cpus: 1
+    mem_limit: 1g
+    networks: [fixtures]
+    volumes:
+      - ./demo/mysql-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --protocol=tcp -h 127.0.0.1 -u copilot_test -p\"$$MYSQL_PASSWORD\" copilot_test -e 'SELECT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  backend:
+    build: ./backend
+    environment:
+      PGHOST: postgres
+      PGUSER: copilot
+      PGDATABASE: copilot
+      PGPASSWORD: ${POSTGRES_PASSWORD:-copilot_local}
+      DATABASE_URL: postgresql+psycopg://
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_TIMEOUT: ${OPENAI_TIMEOUT:-45}
+      OPENAI_MAX_TOKENS: ${OPENAI_MAX_TOKENS:-4096}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:80"
+volumes:
+  postgres_data:
+networks:
+  fixtures:
+    internal: true
