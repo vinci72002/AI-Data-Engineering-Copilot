@@ -224,9 +224,13 @@ def delete_source(project_id: UUID, source_id: UUID, expected_version: int, db: 
 
 class ColumnMeaning(BaseModel):
     database: str | None = None
-    table: str
-    column: str
-    meaning: str = Field(max_length=4000)
+    table: str | None = None
+    column: str | None = None
+    meaning: str = Field(default="", max_length=4000)
+    enum_values: list[str] = Field(default_factory=list, max_length=150)
+    relationships: str = Field(default="", max_length=8000)
+    change_characteristics: str = Field(default="", max_length=8000)
+    sample: str = Field(default="", max_length=15000)
     expected_version: int = Field(ge=1)
 
 
@@ -243,12 +247,18 @@ def edit_meaning(project_id: UUID, source_id: UUID, payload: ColumnMeaning,
         if source.version != payload.expected_version:
             raise HTTPException(409, "Source version changed")
         content = deepcopy(source.content)
-        matches = [column for table in content["tables"]
-                   if table["name"] == payload.table and table["database"] == payload.database
-                   for column in table["columns"] if column["name"] == payload.column]
-        if len(matches) != 1:
-            raise HTTPException(422, "Expected one matching metadata column")
-        matches[0]["meaning"] = payload.meaning
+        if payload.table is None and payload.column is None:
+            content.update(source_type="MYSQL", relationships=payload.relationships,
+                           change_characteristics=payload.change_characteristics, fictional_sample=payload.sample)
+        else:
+            matches = [column for table in content["tables"]
+                       if table["name"] == payload.table and table["database"] == payload.database
+                       for column in table["columns"] if column["name"] == payload.column]
+            if len(matches) != 1:
+                raise HTTPException(422, "Expected one matching metadata column")
+            matches[0]["meaning"] = payload.meaning
+            if "enum_values" in payload.model_fields_set:
+                matches[0]["enum_values"] = payload.enum_values
         updated = SourceVersion(project_id=project_id, source_id=source_id, version=source.version + 1,
                                 name=source.name, kind=source.kind, size=source.size, content=content,
                                 original=source.original, created_at=datetime.now(timezone.utc), deleted=False)

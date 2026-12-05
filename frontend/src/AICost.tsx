@@ -1,3 +1,4 @@
+import { useSessionDraft } from './useSessionDraft'
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Input, InputNumber, Select, Space, Table, Tag } from 'antd'
 
@@ -6,7 +7,7 @@ type Price = { provider: string; model: string; hit: string; miss: string; outpu
 type Budget = { project: string; stage: string; request: string; maximum_requests: number; maximum_retries: number; warning_threshold: string }
 type Attempt = { plan_id: string; attempt: number; model: string; operation: string; stage: string; status: string; cost?: string; created_at: string; usage?: Record<string, number> }
 type Plan = {
-  id: string; status: string; operation: string; provider: string; model: string; thinking: string
+  id: string; run_id?: string; status: string; operation: string; provider: string; model: string; thinking: string
   prompt_version: string; scope: string; context_breakdown: Record<string, number>
   estimated_input: number; estimated_output: number; max_output: number; attempts: number
   estimated_cost: string; reserved_cost: string; remaining_project_budget: string; remaining_stage_budget: string
@@ -24,16 +25,17 @@ async function ai<T>(path: string, method = 'GET', body?: object): Promise<T> {
   return data
 }
 
-export function AIExecutionCostPanel({ project, context, t, onExecuted }: {
-  project: string; context: object; t: Translate; onExecuted: () => void
+export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarted, draftScope = 'full' }: {
+  project: string; context: object; t: Translate; onExecuted: () => void; onStarted?: (runId: string) => void; draftScope?: string
 }) {
   const prefix = `/projects/${project}`
   const [options, setOptions] = useState<Price[]>([])
-  const [model, setModel] = useState<string>()
-  const [thinking, setThinking] = useState('disabled')
-  const [scope, setScope] = useState('focused')
-  const [output, setOutput] = useState(4096)
-  const [attempts, setAttempts] = useState(1)
+  const draftKey = `copilot:analysis:${project}:parameters:${draftScope}`
+  const [model, setModel] = useSessionDraft<string | undefined>(`${draftKey}:model`, undefined)
+  const [thinking, setThinking] = useSessionDraft(`${draftKey}:thinking`, 'disabled')
+  const [scope, setScope] = useSessionDraft(`${draftKey}:scope`, 'focused')
+  const [output, setOutput] = useSessionDraft(`${draftKey}:output`, 4096)
+  const [attempts, setAttempts] = useSessionDraft(`${draftKey}:attempts`, 1)
   const [estimate, setEstimate] = useState<{ key: string; plan: Plan }>()
   const [execution, setExecution] = useState<Plan>()
   const [busy, setBusy] = useState(false)
@@ -77,7 +79,9 @@ export function AIExecutionCostPanel({ project, context, t, onExecuted }: {
     if (!plan) return
     setBusy(true)
     try {
-      setExecution(await ai<Plan>(`${prefix}/plans/${plan.id}/execute`, 'POST', { confirmed: true }))
+      const started = await ai<Plan>(`${prefix}/plans/${plan.id}/execute`, 'POST', { confirmed: true })
+      setExecution(started)
+      if (started.run_id) onStarted?.(started.run_id)
       setEnabled(false)
       setEstimate(undefined)
       setError('')
@@ -202,7 +206,13 @@ export function AIUsage({ project, t }: { project: string; t: Translate }) {
   const paid = rows.reduce((total, row) => total + Number(row.cost ?? 0), 0)
   const successful = new Set(data?.plans.filter(plan => ['SUCCESS','CACHE_HIT'].includes(plan.status)).map(plan => plan.id))
   const distinctArtifacts = new Set(rows.filter(row => successful.has(row.plan_id)).map(row => row.plan_id)).size
-  const count = (field: string) => rows.reduce((total, row) => total + (row.usage?.[field] ?? 0), 0)
+  const count = (field: string) => {
+    const values = rows.flatMap(row => row.usage?.[field] ?? [])
+    if (!rows.length) return 0
+    if (!values.length) return t('Unknown', '未知')
+    const total = values.reduce((sum, value) => sum + value, 0)
+    return values.length === rows.length ? total : t(`${total} known`, `${total}（已知）`)
+  }
   const chart = (key: (row: Attempt) => string) => [...new Set(rows.map(key))].sort().map(label => ({
     label, value: rows.filter(row => key(row) === label).reduce((sum, row) => sum + Number(row.cost ?? 0), 0),
     tokens: rows.filter(row => key(row) === label).reduce((sum, row) =>

@@ -22,8 +22,8 @@ from .schemas import utc_timestamp
 
 router = APIRouter(prefix="/api/ai", tags=["AI governance"])
 ACTIVE = {"QUEUED", "RUNNING"}
-SCHEMA = "findings-v1"
-VALIDATOR = "evidence-v1"
+SCHEMA = "canonical-v7"
+VALIDATOR = "evidence-v4"
 D = Decimal
 
 
@@ -163,8 +163,10 @@ def build_plan(db, project, body):
         key: len(json.dumps(value, ensure_ascii=False).encode()) for key, value in graph_input.items()
     }}
     upper_input = sum(breakdown.values()) + 128
-    estimate_input = (upper_input + 3) // 4
-    estimate_output = min(body.max_output, 1800 if body.requirement_id is None else 600)
+    estimate_output = min(body.max_output, 6000 if body.requirement_id is None else 900)
+    # The last accepted full demo used 3,350 input tokens; structured JSON
+    # and Chinese prose were underestimated by the former four-byte heuristic.
+    estimate_input = (upper_input + 2) // 3
     stage = "requirements"
     budget, project_left, stage_left, requests = balances(db, project.id, stage)
     reserve = cost(price, upper_input, 0, body.max_output) * body.attempts
@@ -181,7 +183,7 @@ def build_plan(db, project, body):
         "request": options, "inputs": inputs["sources"], "artifact_versions": inputs, "graph_input": graph_input, "scope": body.scope,
         "settings": body.model_dump(mode="json"), "price": price, "pricing_version": price["version"],
         "estimated_input": estimate_input, "estimated_output": estimate_output, "max_output": body.max_output,
-        "attempts": body.attempts, "context_breakdown": {key: (value + 3) // 4 for key, value in breakdown.items()},
+        "attempts": body.attempts, "context_breakdown": {key: (value + 2) // 3 for key, value in breakdown.items()},
         "estimated_cost": str(estimated), "reserved_cost": str(reserve), "input_reservation": upper_input,
         "remaining_project_budget": str(project_left), "remaining_stage_budget": str(stage_left),
         "estimation_confidence": "heuristic", "cache_source": str(cached.id) if cached else None,

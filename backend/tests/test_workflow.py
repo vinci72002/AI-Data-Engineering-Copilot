@@ -64,11 +64,12 @@ def test_workflow_review_baseline_and_reanalysis(tmp_path, monkeypatch):
         assert client.post(requirements + "/analysis", json={}).status_code == 428
         assert client.post(sources, json={"name": "Report", "text": "Daily report"}).status_code == 201
         assert client.post(sources + "?ddl=true", json={"name": "Schema", "text": "CREATE TABLE transactions (id INT)"}).status_code == 201
-        authorize(client, project, {})
+        authorize(client, project, {"business_background": "Operator context"})
         process(sessions, graph)
         config = {"configurable": {"thread_id": project}}
         assert graph.get_state(config).tasks[0].interrupts
         current = client.get(requirements + "/requirement").json()[0]
+        assert current["payload"]["supplements"]["business_background"] == "Operator context"
         key = current["artifact_id"]
         approval = {"requirement_id": key, "expected_version": 1, "decision": "APPROVED",
                     "reviewer": "A", "human_interpretation": "UTC", "business_rule": "Use occurrence day",
@@ -81,6 +82,9 @@ def test_workflow_review_baseline_and_reanalysis(tmp_path, monkeypatch):
         assert client.patch(requirements + f"/question/{question['artifact_id']}", json={
             "expected_version": 1, "owner": "PM", "answer": "UTC occurrence day",
         }).status_code == 200
+        assert client.post(requirements + "/baselines", json=baseline_request).status_code == 409
+        assert client.post(requirements + "/reviews", json=[{**approval, "expected_version": 3}]).status_code == 200
+        baseline_request["requirement_versions"][key] = 4
         baseline_response = client.post(requirements + "/baselines", json=baseline_request)
         assert baseline_response.status_code == 201, baseline_response.text
         baseline = baseline_response.json()
@@ -90,12 +94,12 @@ def test_workflow_review_baseline_and_reanalysis(tmp_path, monkeypatch):
         authorize(client, project, {"requirement_id": key})
         process(sessions, graph)
         revised = client.get(requirements + "/requirement").json()[0]
-        assert revised["version"] == 3
+        assert revised["version"] == 5
         assert revised["payload"]["review_status"] == "PENDING_REVIEW"
         assert revised["payload"]["business_rule"] == "Use occurrence day"
         assert revised["payload"]["acceptance_criteria"] == ["human choice"]
         assert client.get(requirements + "/baseline").json() == [baseline]
-        assert len(client.get(requirements + f"/requirement/{key}/versions").json()) == 3
+        assert len(client.get(requirements + f"/requirement/{key}/versions").json()) == 5
 
 
 @pytest.mark.skipif(not os.getenv("COPILOT_TEST_POSTGRES_URL"), reason="Dedicated PostgreSQL required")
@@ -119,10 +123,12 @@ def test_postgres_checkpoint_survives_connection_restart(monkeypatch):
             ):
                 assert client.post(path + "/sources/text" + suffix, json=data).status_code == 201
             prefix = f"/api/ai/projects/{project}"
-            budget = {"project": "0.008", "stage": "0.008"}
+            plans = [client.post(prefix + "/preflight", json={"business_background": label}).json()
+                     for label in ("A", "B")]
+            maximum = max(plans, key=lambda plan: float(plan["reserved_cost"]))["reserved_cost"]
+            budget = {"project": maximum, "stage": maximum}
             assert client.put(prefix + "/budget", json=budget).status_code == 200
-            plan_ids = [client.post(prefix + "/preflight", json={"business_background": label}).json()["id"]
-                        for label in ("A", "B")]
+            plan_ids = [plan["id"] for plan in plans]
 
             def confirm(plan_id):
                 response = client.post(prefix + f"/plans/{plan_id}/execute", json={"confirmed": True})
@@ -156,8 +162,9 @@ def test_postgres_checkpoint_survives_connection_restart(monkeypatch):
                 assert client.patch(records + f"/question/{question['artifact_id']}", json={
                     "expected_version": 1, "owner": "PM", "answer": "UTC",
                 }).status_code == 200
+                assert client.post(records + "/reviews", json=[{**review, "expected_version": 3}]).status_code == 200
                 assert client.post(records + "/baselines", json={
-                    "approver": "PM", "requirement_versions": {key: 2},
+                    "approver": "PM", "requirement_versions": {key: 4},
                 }).status_code == 201
                 process(sessions, graph)
                 assert not graph.get_state(config).next
@@ -173,3 +180,30 @@ def test_postgres_checkpoint_survives_connection_restart(monkeypatch):
                     db.execute(delete(model).where(model.project_id == project))
                 db.execute(delete(Project).where(Project.id == project))
             sessions.kw["bind"].dispose()
+
+
+def test_scoped_proposal_requires_explicit_application(tmp_path, monkeypatch):
+    sessions = session_factory(f"sqlite:///{tmp_path / 'proposal.db'}")
+    Base.metadata.create_all(sessions.kw["bind"])
+    gateway = TestGateway()
+    graph = graph_for(gateway, InMemorySaver(), sessions)
+    with TestClient(create_app(sessions, gateway)) as client:
+        configure_pricing(client, monkeypatch)
+        project = client.post("/api/projects",json={"name":"Report"}).json()["id"]
+        path = f"/api/projects/{project}"
+        records = path + "/requirements"
+        assert client.post(path + "/sources/text",json={"name":"Report","text":"Daily report"}).status_code == 201
+        assert client.post(path + "/sources/text?ddl=true",json={"name":"DDL","text":"CREATE TABLE transactions (id INT)"}).status_code == 201
+        authorize(client, project, {})
+        process(sessions, graph)
+        initial = client.get(records + "/requirement").json()[0]
+        plan = authorize(client,project,{"requirement_id":initial["artifact_id"],"preview_only":True})
+        process(sessions,graph)
+        assert client.get(records + "/requirement").json()[0]["version"] == initial["version"]
+        history = client.get(records + "/run").json()
+        proposed = next(row for row in history if row["artifact_id"] == plan["run_id"])
+        assert proposed["payload"]["state"] == "PROPOSAL_READY"
+        assert proposed["payload"]["proposal"]["after"]["ai_interpretation"] != initial["payload"]["ai_interpretation"]
+        result = client.post(records + f"/run/{plan['run_id']}/proposal",json={"reviewer":"Engineer","action":"APPLY"})
+        assert result.status_code == 200,result.text
+        assert client.get(records + "/requirement").json()[0]["version"] == initial["version"] + 1

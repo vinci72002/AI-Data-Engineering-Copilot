@@ -30,7 +30,7 @@ def workspace(tmp_path, monkeypatch):
         user = json.loads(body["messages"][1]["content"])
         section = user["sections"][0]
         finding = {"source_reference": section["id"], "source_text": section["text"],
-                   "title": "Date", "category": "RISK", "ai_interpretation": "Date is ambiguous",
+                   "title": "Date", "category": "RISK", "module": "risks", "ai_interpretation": "Date is ambiguous",
                    "source_tables": [], "source_columns": [], "target_fields": [], "acceptance_criteria": [],
                    "assumptions": [], "open_questions": ["Which date?"], "risk_level": "HIGH",
                    "priority": "HIGH", "evidence_status": "MISSING"}
@@ -98,6 +98,8 @@ def test_cache_ledger_and_truncation(workspace):
     assert len(calls) == 2 and calls[-1]["thinking"] == {"type": "enabled"}
     report = client.get(root + f"/plans/{third['id']}").json()
     assert report["status"] == "TRUNCATED"
+    history = client.get(f"/api/projects/{project}/requirements/run").json()
+    assert next(row for row in history if row["artifact_id"] == report["run_id"])["payload"]["state"] == "TRUNCATED"
     assert report["result"]["usage_based_cost"] == "0.00008412"
     assert report["result"]["request_count"] == 1
 

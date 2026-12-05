@@ -10,13 +10,14 @@ from langgraph.types import Command, interrupt
 from psycopg import Connection
 from sqlalchemy import select, text
 
+from .canonical import decision_type, module_for, question_key
 from .analysis import GatewayError, execution_control
 from .governance import ExecutionControl, input_matches, settle
 from .models import AIExecutionPlan
 from uuid import UUID
 from .models import RequirementArtifact
 from .projects import find_project
-from .review import append, get_record, latest, versions
+from .review import active_requirements, append, generated_summary, get_record, latest, versions
 from .sources import active_sources
 
 
@@ -69,10 +70,13 @@ def publish(db, run, output, project_row):
     from uuid import UUID
 
     project = run.project_id
-    prior_rows = latest(db, project, "requirement")
     target = run.payload["request"].get("requirement_id")
-    successful = not output["error"] and (not target or len(output["result"]) == 1)
+    prior_rows = latest(db, project, "requirement") if target else active_requirements(db, project)
+    duplicate_summaries = not target and sum(generated_summary(finding) for finding in output["result"]) > 1
+    successful = not output["error"] and not duplicate_summaries and (not target or len(output["result"]) == 1)
     error = output["error"] or ("" if successful else "Single requirement analysis must return one finding")
+    if duplicate_summaries:
+        error = "Full analysis returned more than one business summary"
     if run.payload["inputs"] != versions(active_sources(db, project)):
         successful = False
         error = "Analysis inputs changed while the model was running"
@@ -83,40 +87,95 @@ def publish(db, run, output, project_row):
     if project_row.deleted_at:
         successful = False
         error = "Project deleted before publication"
+    if successful and target and run.payload["request"].get("preview_only"):
+        prior = get_record(db, project, "requirement", UUID(target))
+        finding = output["result"][0]
+        if module_for(finding) != module_for(prior.payload):
+            successful = False
+            error = "Scoped proposal changed the requirement module"
+        else:
+            keys = ("title", "ai_interpretation", "detail", "acceptance_criteria", "source_reference", "source_text",
+                    "source_tables", "source_columns", "target_fields", "evidence_status", "open_questions", "risk_level")
+            proposal = {"requirement_id":target, "version":prior.version,
+                        "before":{key:prior.payload.get(key) for key in keys},
+                        "after":{key:finding[key] for key in keys if key in finding}}
+            if plan:
+                settle(db, run.payload["plan_id"], output, "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS")
+            append(db, project, "run", {**run.payload, "state":"PROPOSAL_READY", "proposal":proposal,
+                                        "calls":output["calls"], "error":""}, run)
+            return
     if successful:
         matched = set()
         for finding in output["result"]:
             prior = next((row for row in prior_rows if str(row.artifact_id) == target
                           or (not target and row.artifact_id not in matched
+                              and row.payload.get("origin") != "HUMAN_SUPPLEMENT"
+                              and row.payload["review_status"] != "REJECTED"
                               and row.payload["source_reference"].rsplit(":", 2)[0] == finding["source_reference"].rsplit(":", 2)[0]
                               and row.payload["title"].casefold() == finding["title"].casefold())), None)
+            if not target:
+                names = {table["name"].strip().casefold() for table in (finding.get("detail") or {}).get("target_tables", [])
+                         if table["name"].strip()}
+                if names:
+                    prior = next((row for row in prior_rows if row.artifact_id not in matched
+                                  and row.payload.get("origin") != "HUMAN_SUPPLEMENT"
+                                  and row.payload["review_status"] != "REJECTED"
+                                  and names == {table["name"].strip().casefold()
+                                                for table in (row.payload.get("detail") or {}).get("target_tables", [])
+                                                if table["name"].strip()}), prior)
+            if not target and generated_summary(finding):
+                prior = next((row for row in prior_rows if generated_summary(row.payload)
+                              and row.payload["review_status"] != "REJECTED"), prior)
             if prior:
                 matched.add(prior.artifact_id)
                 if prior.payload.get("finding") == finding and prior.payload["inputs"] == run.payload["inputs"]:
+                    if not target:
+                        append(db, project, "requirement", {**prior.payload, "analysis_run_id": str(run.artifact_id)}, prior)
                     continue
             payload = {
                 **(prior.payload if prior else {}),
                 **finding, "finding": finding,
                 "inputs": run.payload["inputs"], "review_status": "PENDING_REVIEW",
                 "document_id": str(UUID(finding["source_reference"].split(":")[0])),
+                "module": module_for(finding),
+                "supplements": {key: value for key, value in
+                                {**run.payload["request"], "project_description": project_row.description}.items()
+                                if key != "requirement_id" and value},
+                "analysis_run_id": str(run.artifact_id),
             }
+            if prior and prior.payload.get("human_detail") is not None:
+                payload["detail"] = prior.payload["human_detail"]
             if prior and prior.payload.get("reviewer"):
                 payload["acceptance_criteria"] = prior.payload["acceptance_criteria"]
             record = append(db, project, "requirement", payload, prior)
+            category = decision_type(finding)
+            detail = finding.get("detail") or {}
             for question in dict.fromkeys(finding["open_questions"]):
                 if not question.strip():
                     continue
                 existing = next((row for row in latest(db, project, "question")
-                                 if row.payload["requirement_id"] == str(record.artifact_id)
-                                 and row.payload["question"] == question), None)
-                if existing is None:
+                                 if row.payload.get("decision_type", "BUSINESS") == category
+                                 and question_key(row.payload["question"]) == question_key(question)), None)
+                if existing is not None:
+                    links = set(existing.payload.get("requirement_ids") or [existing.payload["requirement_id"]])
+                    if str(record.artifact_id) not in links:
+                        links.add(str(record.artifact_id))
+                        append(db, project, "question", {
+                            **existing.payload, "requirement_ids": sorted(links),
+                            "blocking": existing.payload["blocking"] or category != "TECHNICAL"
+                            and (finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT"),
+                        }, existing)
+                        db.flush()
+                else:
                     append(db, project, "question", {
                         "requirement_id": str(record.artifact_id), "question": question,
-                        "reason": finding["evidence_status"], "business_impact": finding["ai_interpretation"],
-                        "suggested_options": [], "risk_level": finding["risk_level"],
-                        "blocking": finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT",
+                        "reason": finding["evidence_status"], "business_impact": detail.get("impact") or finding["ai_interpretation"],
+                        "decision_type": category, "recommendation": detail.get("recommendation", ""),
+                        "suggested_options": detail.get("suggested_options", []), "risk_level": finding["risk_level"],
+                        "blocking": category != "TECHNICAL" and (finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT"),
                         "owner": "", "answer": "", "resolution_status": "OPEN",
                     })
+                    db.flush()
     if plan:
         status = "FAILED" if not successful else "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS"
         settle(db, run.payload["plan_id"], {**output, "error": error}, status)
@@ -125,7 +184,9 @@ def publish(db, run, output, project_row):
                                       "calls": output["calls"]}, run)
         db.flush()
         run = get_record(db, project, "run", run.artifact_id)
-    append(db, project, "run", {**run.payload, "state": "HUMAN_REVIEW_PENDING" if successful else "FAILED",
+    truncated = any(call.get("finish_reason") == "length" for call in output["calls"])
+    state = "HUMAN_REVIEW_PENDING" if successful else "TRUNCATED" if truncated else "FAILED"
+    append(db, project, "run", {**run.payload, "state": state,
                                  "calls": output["calls"], "error": error}, run)
 
 

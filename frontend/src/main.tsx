@@ -18,13 +18,13 @@ import { BudgetEditor, ModelPricing } from './AICost'
 import { LLMSettings, Requirements } from './Requirements'
 
 const navigation = [
-  [BarChartOutlined, 'Dashboard', '仪表盘'], [FolderOpenOutlined, 'Projects', '项目'],
-  [FileTextOutlined, 'Requirements', '需求'], [AuditOutlined, 'Human Review', '人工审核'],
-  [ApartmentOutlined, 'Architecture', '架构'], [FileTextOutlined, 'Technical Design', '技术方案'],
-  [CodeOutlined, 'Code Workspace', '代码工作区'], [AuditOutlined, 'Test Cases', '测试用例'],
-  [ThunderboltOutlined, 'Execution Center', '执行中心'], [LinkOutlined, 'Traceability', '需求追溯'],
-  [SettingOutlined, 'Settings', '设置'],
+  [FileTextOutlined, 'Requirement Input', '需求输入', 'documents'],
+  [ThunderboltOutlined, 'AI Analysis', 'AI 分析', 'analysis'],
+  [AuditOutlined, 'Human Review', '人工审核', 'review'],
+  [BarChartOutlined, 'AI Usage & Cost', 'AI 用量与费用', 'usage'],
+  [HistoryOutlined, 'Workflow History', '工作流历史', 'workflow'],
 ] as const
+const utilityPages = [['Dashboard', '仪表盘'], ['Projects', '项目'], ['Settings', '设置']] as const
 const statusColor: Record<Status, string> = { DRAFT: 'default', ACTIVE: 'cyan', ARCHIVED: 'purple' }
 
 function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (value: boolean) => void }) {
@@ -96,7 +96,8 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
   }
 
   const showProjects = page === 'Projects' || page === 'Dashboard'
-  const current = navigation.find(([, key]) => key === page)!
+  const current = navigation.find(([, key]) => key === page)
+  const utility = utilityPages.find(([key]) => key === page)
   const language = <Segmented value={chinese ? '中文' : 'English'} options={['English', '中文']}
     onChange={value => setChinese(value === '中文')} />
 
@@ -109,10 +110,11 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
         items={navigation.map(([Icon, key, label]) => ({ key, icon: <Icon aria-hidden="true" />, label: t(key, label) }))} />
     </Layout.Sider>
     <Layout>
-      <Layout.Header className="topbar"><span><ApiOutlined /> {t('Data Engineering', '数据工程')}</span>{language}</Layout.Header>
+      <Layout.Header className="topbar"><span><ApiOutlined /> {t('Data Engineering', '数据工程')}</span><Space>{utilityPages.map(([key, label]) =>
+        <Button key={key} type={page === key ? 'primary' : 'text'} onClick={() => setPage(key)}>{t(key, label)}</Button>)}{language}</Space></Layout.Header>
       <Layout.Content className="content">
         <div className="page-heading">
-          <div><Typography.Title level={1}>{t(current[1], current[2])}</Typography.Title>
+          <div><Typography.Title level={1}>{current ? t(current[1], current[2]) : utility ? t(utility[0], utility[1]) : page}</Typography.Title>
           {showProjects && <Typography.Text type="secondary">
             {page === 'Dashboard' ? t('Track project activity and status.', '跟踪项目活动和状态。')
               : t('Manage projects and inspect their revision history.', '管理项目并查看历史版本。')}
@@ -157,10 +159,7 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
           <ModelPricing t={t} />
           <BudgetEditor path="/budget/default" t={t} />
         </Space>}
-        {['Requirements', 'Human Review'].includes(page) && <Requirements key={page}
-          projects={projects} chinese={chinese} initialTab={page === 'Human Review' ? 'review' : 'documents'} />}
-        {!showProjects && !['Settings', 'Requirements', 'Human Review'].includes(page) && <Alert showIcon type="info"
-          message={t('Scheduled for a later phase', '将在后续阶段实现')} />}
+        {current && <Requirements key={page} projects={projects} chinese={chinese} initialTab={current[3]} />}
       </Layout.Content>
     </Layout>
     <Modal forceRender open={editor !== null} title={editor === 'new' ? t('New project', '新建项目') : t('Edit project', '编辑项目')}
