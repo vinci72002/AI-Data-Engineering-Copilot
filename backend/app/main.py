@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .analysis import Gateway
+from .development import router as development_router
 from .governance import router as governance_router
 from .review import router as review_router, settings
 from .workflow import start_worker
@@ -42,6 +43,7 @@ def create_app(sessions=None, gateway=None, *, run_worker=None):
     app.include_router(review_router)
     app.include_router(settings)
     app.include_router(governance_router)
+    app.include_router(development_router)
 
     @app.middleware("http")
     async def log_request(request: Request, call_next):

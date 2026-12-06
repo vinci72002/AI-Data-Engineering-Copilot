@@ -53,10 +53,21 @@ To also verify PostgreSQL migrations and concurrent updates, set `COPILOT_TEST_P
 
 ## Demo and roadmap
 
-The [fictional trading report](demo/requirements.md) and [MySQL schema](demo/mysql-schema.sql) are inputs for the Phase 2–5 workflow. For Phase 2, create a project, upload `demo/phase2-requirements.md` under Requirements, and import `demo/mysql-schema.sql` under Database Metadata. Check model configuration in Settings, estimate and confirm AI Analysis, review findings, resolve blocking questions and lock a requirement baseline. Architecture, code generation, SQL execution and downstream traceability are planned. See the [development plan](docs/development-plan.md) for the review checkpoints.
+The [fictional trading report](demo/requirements.md) and [MySQL schema](demo/mysql-schema.sql) are inputs for the Phase 2–5 workflow. For Phase 2, create a project, upload `demo/phase2-requirements.md` under Requirement Input → Business Requirements, and import `demo/mysql-schema.sql` under Data Source Definition. Check model configuration in Settings, estimate and confirm AI Analysis, review findings, resolve blocking questions and confirm the analysis as a whole in Human Review. See the [development plan](docs/development-plan.md) for the review checkpoints.
 
 ## AI execution cost controls
 
 Open Settings and add the active provider/model's USD prices per million tokens, with a source and a conservative tier. For DeepSeek, obtain the current figures from its pricing documentation and select explicit thinking support only for supported models. Project AI Usage & Cost provides usage totals, CSV and project limits. The default project budget is USD 1.00.
 
-In Requirements → AI Analysis or a selected item under Human Review, choose **Estimate cost**, review the price and reserved amount, then choose **Confirm & Generate**. The preview is local. Confirming a plan can incur provider charges. Use the status indicator in Settings to check that credentials and model configuration have been loaded. See the [AI cost control design](docs/ai-cost-control-design.md) for APIs, limitations and the Phase 3 extension point.
+In AI Analysis or a selected item under Human Review, choose **Estimate cost**, review the price and reserved amount, then choose **Confirm & Generate**. The preview is local. Confirming a plan can incur provider charges. Use the status indicator in Settings to check that credentials and model configuration have been loaded. See the [AI cost control design](docs/ai-cost-control-design.md) for APIs, limitations and the Phase 3 extension point.
+
+
+## Phase 3.0 development workbench
+
+Open Technology Selection, Technical Design, Code Generation or Test Plan Generation in the Design and Development navigation group. These pages offer manual drafts and version history. Confirm the analysis in Human Review, confirm a technology selection, and then confirm a technical design to unlock the code and test planning editors. Each draft records its confirmed analysis snapshot and upstream revision. Saving against changed inputs makes downstream artifacts require an update while preserving prior versions.
+
+Use the code page to edit a local project file tree and export a saved revision as ZIP. The test planning page stores planned scenarios, cases, data, validation SQL text and an acceptance matrix. See the [development workbench design](docs/phase3-design.md).
+
+## Phase 3.1 technology selection
+
+Open **Technology Selection** after confirming the requirements. Inherited constraints appear alongside editable environment facts. Save any environment changes, then use **Estimate cost** and **Confirm & Generate** to create a structured recommendation. Review the stack and route, record decisions for blocking questions, save and confirm the revision to unlock Technical Design. Selection uses the project budget and usage ledger. Technical design, code and test plan generation remain manual at this stage.

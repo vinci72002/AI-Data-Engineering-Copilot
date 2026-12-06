@@ -1,5 +1,6 @@
 """Durable analysis queue with a LangGraph checkpoint per project."""
 from contextlib import contextmanager
+import json
 from threading import Event, Thread
 from typing import TypedDict
 
@@ -8,10 +9,12 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from psycopg import Connection
+from pydantic import ValidationError
 from sqlalchemy import select, text
 
 from .canonical import decision_type, module_for, question_key
-from .analysis import GatewayError, execution_control
+from .analysis import GatewayError, execution_control, parse_model_output
+from .development import Selection, stage_rows
 from .governance import ExecutionControl, input_matches, settle
 from .models import AIExecutionPlan
 from uuid import UUID
@@ -19,6 +22,7 @@ from .models import RequirementArtifact
 from .projects import find_project
 from .review import active_requirements, append, generated_summary, get_record, latest, versions
 from .sources import active_sources
+from .selection import Alternative, Choice, Issue, Route, SelectionOutput, Technology, selection_messages, validate_output
 
 
 class State(TypedDict, total=False):
@@ -26,6 +30,7 @@ class State(TypedDict, total=False):
     sections: list[dict]
     tables: list[dict]
     context: dict
+    selection: dict
     result: list[dict]
     calls: list[dict]
     error: str
@@ -46,7 +51,25 @@ def graph_for(gateway, checkpointer, sessions=None):
                     cached = db.get(AIExecutionPlan, UUID(control.plan["cache_source"]))
                     return {"result": cached.result["findings"], "calls": [], "error": ""}
             token = execution_control.set(control)
-            result, calls = gateway.analyze(state["sections"], state["tables"], state["context"])
+            if selection := state.get("selection"):
+                response, calls = gateway.request(*selection_messages(selection), structured=True)
+                try:
+                    result = [validate_output(parse_model_output(response), selection)]
+                except json.JSONDecodeError as error:
+                    raise GatewayError(f"Selection output is not valid JSON (line {error.lineno}, column {error.colno})", calls) from error
+                except ValidationError as error:
+                    known = {key for model in (SelectionOutput, Choice, Route, Alternative, Issue) for key in model.model_fields}
+                    details = []
+                    for item in error.errors(include_input=False, include_context=False, include_url=False)[:4]:
+                        path = ".".join(str(key) if isinstance(key, int) or key in known else "<unknown field>"
+                                        for key in item["loc"])
+                        reason = "duplicate dimensions" if not path and item["type"] == "value_error" else item["type"]
+                        details.append(f"{path or 'response'} ({reason})")
+                    raise GatewayError("Selection output schema validation failed: " + "; ".join(details), calls) from error
+                except ValueError as error:
+                    raise GatewayError(f"Selection output validation failed: {error}", calls) from error
+            else:
+                result, calls = gateway.analyze(state["sections"], state["tables"], state["context"])
             return {"result": result, "calls": calls, "error": ""}
         except GatewayError as error:
             return {"result": [], "calls": error.calls, "error": str(error)}
@@ -61,13 +84,44 @@ def graph_for(gateway, checkpointer, sessions=None):
     graph.add_node("analyze", analyze)
     graph.add_node("human_review", human_review)
     graph.add_edge(START, "analyze")
-    graph.add_conditional_edges("analyze", lambda state: END if state["error"] else "human_review")
+    graph.add_conditional_edges("analyze", lambda state: END if state["error"] or state.get("selection") else "human_review")
     graph.add_edge("human_review", END)
     return graph.compile(checkpointer=checkpointer)
 
 
+def publish_selection(db, run, output, project_row):
+    project = run.project_id
+    plan = db.get(AIExecutionPlan, UUID(run.payload["plan_id"]))
+    error = output["error"]
+    if not error and (project_row.deleted_at or not input_matches(db, project_row, plan.payload)):
+        error = "Confirmed selection inputs changed before publication"
+    state = "FAILED"
+    status = "FAILED"
+    if not error:
+        previous = stage_rows(db, project).get("selection")
+        prior = previous.payload["content"] if previous else {"stage": "selection"}
+        selection_input = run.payload["graph_input"]["selection"]
+        content = Selection.model_validate({**prior, "technology": Technology(
+            environment=selection_input["environment"], **output["result"][0],
+        )})
+        append(db, project, "development", {
+            "stage": "selection", "state": "PENDING_CONFIRMATION", "content": content.model_dump(),
+            "analysis_version_id": run.payload["analysis_version_id"],
+            "analysis_version": run.payload["analysis_version"], "upstream_id": None, "upstream_version": None,
+            **({"manual_technologies": previous.payload["manual_technologies"]}
+               if previous and previous.payload.get("manual_technologies") else {}),
+        }, previous)
+        state = "SELECTION_READY"
+        status = "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS"
+    elif any(call.get("finish_reason") == "length" for call in output["calls"]):
+        state = "TRUNCATED"
+    settle(db, run.payload["plan_id"], {**output, "error": error}, status)
+    append(db, project, "run", {**run.payload, "state": state, "calls": output["calls"], "error": error}, run)
+
+
 def publish(db, run, output, project_row):
-    from uuid import UUID
+    if run.payload.get("operation") == "selection":
+        return publish_selection(db, run, output, project_row)
 
     project = run.project_id
     target = run.payload["request"].get("requirement_id")
@@ -227,6 +281,8 @@ def process_project(sessions, graph, project_id):
         baseline = max(latest(db, project_id, "baseline"), key=lambda row: row.created_at, default=None)
         if run and run.payload["state"] == "QUEUED":
             run = append(db, project_id, "run", {**run.payload, "state": "ANALYSIS_RUNNING"}, run)
+    if run and run.payload.get("operation") == "selection":
+        config["configurable"]["thread_id"] += ":selection"
     checkpoint = graph.get_state(config)
     if run is None:
         if baseline and checkpoint.next == ("human_review",) and checkpoint.values.get("run_id") in baseline.payload["run_ids"]:

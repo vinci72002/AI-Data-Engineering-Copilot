@@ -262,3 +262,60 @@ def test_overall_confirmation_does_not_require_row_approval_and_input_becomes_st
         assert downstream["modules"]["overview"][0]["payload"]["analysis_status"] == "CONFIRMED"
         client.patch(f"/api/projects/{project}", json={"description":"New scope"})
         assert client.get(root + "/development-input").status_code == 409
+
+
+def test_overall_confirmation_requires_structured_source_correction(tmp_path):
+    sessions = session_factory(f"sqlite:///{tmp_path / 'source-correction.db'}")
+    Base.metadata.create_all(sessions.kw["bind"])
+    with TestClient(create_app(sessions)) as client:
+        project = client.post("/api/projects", json={"name": "Daily report"}).json()["id"]
+        root = f"/api/projects/{project}/requirements"
+        created = client.post(root + "/supplements", json={
+            "title": "Daily report", "rule": "Produce a daily report", "module": "calculation",
+            "detail": {"target_tables": [{"name": "daily_report", "mappings": [
+                {"target": "report_date", "source_type": "SYSTEM"},
+                {"target": "vip_level", "source_type": "LOOKUP"},
+            ]}]},
+        })
+        assert created.status_code == 201, created.text
+        row = client.get(root + "/requirement").json()[0]
+        identifier = row["artifact_id"]
+
+        def confirm(version):
+            return client.post(root + "/review-completion", json={
+                "overall": True, "requirement_versions": {identifier: version},
+            })
+
+        blocked = confirm(row["version"])
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"] == ["daily_report.vip_level: confirm source fields"]
+        table = row["payload"]["detail"]["target_tables"][0]
+        endpoint = f"{root}/requirement/{identifier}/target-tables"
+        attempted = {**table, "review_status": "APPROVED", "mappings": [
+            {**field, "review_status": "APPROVED"} for field in table["mappings"]]}
+        assert client.put(endpoint, json={
+            "expected_version": row["version"], "target_tables": [attempted],
+        }).status_code == 422
+        assert client.get(root + "/requirement").json()[0]["version"] == row["version"]
+        corrected_table = {**table, "mappings": [table["mappings"][0]]}
+        corrected = client.put(endpoint, json={
+            "expected_version": row["version"], "target_tables": [corrected_table],
+        })
+        assert corrected.status_code == 200, corrected.text
+        complete = confirm(corrected.json()["version"])
+        assert complete.status_code == 201, complete.text
+        downstream = client.get(root + "/development-input").json()
+        assert downstream["analysis_version_id"] == complete.json()["artifact_id"]
+        confirmed_table, = downstream["target_tables"]
+        assert confirmed_table["review_status"] == "APPROVED"
+        assert [(item["target"], item["review_status"]) for item in confirmed_table["mappings"]] == [
+            ("report_date", "APPROVED"),
+        ]
+        assert client.get(root + "/workflow/status").json()["state"] == "BASELINE_LOCKED"
+        renamed = client.put(endpoint, json={
+            "expected_version": corrected.json()["version"],
+            "target_tables": [{**corrected_table, "description": "Changed scope"}],
+        })
+        assert renamed.status_code == 200, renamed.text
+        assert client.get(root + "/development-input").status_code == 409
+        assert client.get(root + "/workflow/status").json()["state"] != "BASELINE_LOCKED"

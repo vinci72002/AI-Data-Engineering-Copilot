@@ -108,7 +108,7 @@ class Review(BaseModel):
     requirement_id: UUID
     expected_version: int = Field(ge=1)
     decision: Literal["APPROVED", "REJECTED", "NEEDS_CLARIFICATION"]
-    reviewer: str = Field(min_length=1, max_length=120)
+    reviewer: str = Field(default="Local reviewer", min_length=1, max_length=120)
     human_interpretation: str = Field(default="", max_length=20_000)
     business_rule: str = Field(default="", max_length=20_000)
     acceptance_criteria: list[str] | None = Field(default=None, max_length=100)
@@ -121,13 +121,13 @@ class Review(BaseModel):
 
 class QuestionResolution(BaseModel):
     expected_version: int = Field(ge=1)
-    owner: str = Field(min_length=1, max_length=120)
+    owner: str = Field(default="Local reviewer", min_length=1, max_length=120)
     answer: str = Field(min_length=1, max_length=20_000)
     disposition: Literal["RESOLVED", "REMOVED"] = "RESOLVED"
 
 
 class BaselineApproval(BaseModel):
-    approver: str = Field(min_length=1, max_length=120)
+    approver: str = Field(default="Local reviewer", min_length=1, max_length=120)
     requirement_versions: dict[UUID, int]
     overall: bool = False
 
@@ -273,7 +273,7 @@ class ManualRequirement(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     module: Module
     rule: str = Field(min_length=1, max_length=12000)
-    author: str = Field(min_length=1, max_length=120)
+    author: str = Field(default="Local reviewer", min_length=1, max_length=120)
     detail: Detail | None = None
 
 
@@ -311,7 +311,7 @@ def supplement(project_id: UUID, body: ManualRequirement, db: Session = Depends(
 
 class TableReview(BaseModel):
     expected_version: int = Field(ge=1)
-    reviewer: str = Field(min_length=1, max_length=120)
+    reviewer: str = Field(default="Local reviewer", min_length=1, max_length=120)
     target_tables: list[TargetTable] = Field(max_length=50)
 
 
@@ -367,7 +367,7 @@ def update_target_tables(project_id: UUID, artifact_id: UUID, body: TableReview,
 class AcceptanceReview(BaseModel):
     requirement_id: UUID
     expected_version: int = Field(ge=1)
-    reviewer: str = Field(min_length=1, max_length=120)
+    reviewer: str = Field(default="Local reviewer", min_length=1, max_length=120)
     items: list[AcceptanceItem] = Field(max_length=100)
 
 
@@ -529,6 +529,8 @@ def readiness_issues(db, project_id, requirements):
                 and p["review_status"] != "APPROVED"):
             issues.append(f"{p['title']}: resolve the conflicting rule")
     for table in tables:
+        if not table["mappings"]:
+            issues.append(f"{table['name']}: add at least one target field")
         for field in table["mappings"]:
             missing, ambiguous = source_issues({"source_columns": field["sources"]}, metadata + projected_sources)
             if missing or ambiguous or (field.get("source_type") in {"DIRECT","LOOKUP"} and not field["sources"]):
@@ -537,7 +539,7 @@ def readiness_issues(db, project_id, requirements):
 
 
 class ProposalDecision(BaseModel):
-    reviewer: str = Field(min_length=1, max_length=120)
+    reviewer: str = Field(default="Local reviewer", min_length=1, max_length=120)
     action: Literal["APPLY", "DISMISS"]
 
 
@@ -634,8 +636,14 @@ def lock_baseline(project_id: UUID, approval: BaselineApproval, db: Session = De
                 return previous
         approved = snapshot(accepted)
         if approval.overall:
-            approved = [{**row, "payload": {**row["payload"], "review_status": "APPROVED",
-                                           "analysis_status": "CONFIRMED"}} for row in approved]
+            for row in approved:
+                payload = row["payload"]
+                tables = [{**table, "review_status": "APPROVED",
+                           "mappings": [{**field, "review_status": "APPROVED"} for field in table["mappings"]]}
+                          for table in target_tables(payload, row["artifact_id"]) if table["name"]]
+                payload.update(review_status="APPROVED", analysis_status="CONFIRMED")
+                if tables:
+                    payload["detail"] = {**(payload.get("detail") or {}), "target_tables": tables}
         grouped = specification(approved)
         baseline = append(db, project_id, "baseline", {
             "approver": approval.approver, "state": "BASELINE_LOCKED", "review_completed": True,
@@ -782,7 +790,7 @@ def workflow_status(project_id: UUID, db: Session = Depends(get_session)):
     find_project(db, project_id)
     sources = active_sources(db, project_id)
     inputs = versions(sources)
-    runs = latest(db, project_id, "run")
+    runs = [row for row in latest(db, project_id, "run") if row.payload.get("operation") != "selection"]
     run = max(runs, key=lambda row: row.created_at, default=None)
     state = "EMPTY"
     if any(source.kind == "DOCUMENT" for source in sources):
@@ -801,10 +809,13 @@ def workflow_status(project_id: UUID, db: Session = Depends(get_session)):
                 for row in requirements
             ):
                 state = "REQUIREMENT_APPROVED"
-                current = {str(row.artifact_id): row.version for row in requirements}
-                for baseline in latest(db, project_id, "baseline"):
-                    if baseline.payload.get("reviewed_versions") == current:
-                        state = "BASELINE_LOCKED"
-                        break
+    if state not in {"QUEUED", "ANALYSIS_RUNNING", "ANALYSIS_COMPLETED"}:
+        try:
+            development_input(project_id, db)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+        else:
+            state = "BASELINE_LOCKED"
     return WorkflowStatus(workflow_id=f"requirements:{project_id}", thread_id=project_id,
                           state=state, analysis_run_id=run.artifact_id if run else None)

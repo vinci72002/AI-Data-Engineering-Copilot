@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Checkbox, Col, Input, Row, Select, Space, Tabs, Tag } from 'antd'
 import { Project } from './api'
 import { AIExecutionCostPanel, AIUsage } from './AICost'
-import { Detail, DetailEditor, Metadata, TargetTable, RequirementModules, modules } from './RequirementModules'
+import { Detail, Metadata, RequirementModules, TargetTable, modules } from './RequirementModules'
 import { useSessionDraft } from './useSessionDraft'
 
 type Source = {
@@ -16,6 +16,7 @@ type Finding = {
   title: string; source_reference: string; source_text: string; ai_interpretation: string
   review_status: string; evidence_status: string; category: string; risk_level: string
   human_interpretation?: string; revised_interpretation?: string; business_rule?: string; acceptance_criteria: string[]
+  operation?: string
   proposal?: { requirement_id: string; version: number; before: Record<string, unknown>; after: Record<string, unknown> }
   follow_up_stage?: string; analysis_status?: string
   request?: { requirement_id?: string | null }; state?: string; error?: string; question?: string; answer?: string; resolution_status?: string
@@ -36,7 +37,10 @@ async function request<T>(url: string, method = 'GET', data?: unknown): Promise<
   })
   if (!response.ok) {
     const error = await response.json()
-    throw Error(typeof error.detail === 'string' ? error.detail : JSON.stringify(error.detail))
+    const detail = error.detail
+    throw Error(typeof detail === 'string' ? detail
+      : Array.isArray(detail) && detail.every(item => typeof item === 'string') ? detail.join('\n')
+      : JSON.stringify(detail))
   }
   return response.status === 204 ? undefined as T : response.json()
 }
@@ -111,42 +115,27 @@ function ProjectRequirements({ project, initialTab, t }: {
   const [busy, setBusy] = useState(false)
   const [name, setName] = useState('')
   const [text, setText] = useState('')
-  const [actor, setActor] = useState('')
   const [filter, setFilter] = useState('')
   const [category, setCategory] = useState<string>()
   const [reviewStatus, setReviewStatus] = useState<string>()
   const [risk, setRisk] = useState<string>()
   const [blocking, setBlocking] = useState(false)
-  const [selected, setSelected] = useState<string>()
   const [sourceSelected, setSourceSelected] = useState<string>()
   const [history, setHistory] = useState<{ version: number; payload?: Record<string, unknown> }[]>([])
   const [historySelection, setHistorySelection] = useState('')
   const [baseline, setBaseline] = useState<Artifact>()
-  const [selectedVersion, setSelectedVersion] = useState<number>()
-  const [revised, setRevised] = useState('')
-  const [interpretation, setInterpretation] = useState('')
-  const [rule, setRule] = useState('')
-  const [criteria, setCriteria] = useState('')
-  const [notes, setNotes] = useState('')
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [workflowState, setWorkflowState] = useState('')
   const [startedRun, setStartedRun] = useState<string>()
   const draftKey = `copilot:analysis:${project}`
   const [savedTab, setTab] = useSessionDraft(`${draftKey}:tab:${initialTab}:decision-workbench`, initialTab === 'review' ? 'questions' : initialTab)
   const allowedTabs = initialTab === 'documents' ? ['documents', 'metadata']
-    : initialTab === 'review' ? ['review', 'questions'] : [initialTab]
-  const tab = allowedTabs.includes(savedTab) ? savedTab : initialTab
-  const [detail, setDetail] = useState<Detail>({})
-  const [reviewModule, setReviewModule] = useState('overview')
+    : initialTab === 'review' ? ['questions'] : [initialTab]
+  const tab = allowedTabs.includes(savedTab) ? savedTab : allowedTabs[0]
   const [questionType, setQuestionType] = useState<string>()
   const [questionModule, setQuestionModule] = useState<string>()
   const [questionStatus, setQuestionStatus] = useState<string>()
-  const [linkedQuestion, setLinkedQuestion] = useState<string>()
   const [preview, setPreview] = useState('')
-  const [supplementTitle, setSupplementTitle] = useState('')
-  const [supplementRule, setSupplementRule] = useState('')
-  const [supplementModule, setSupplementModule] = useState('overview')
-  const [focusedQuestion, setFocusedQuestion] = useState<string>()
   const [proposalTarget, setProposalTarget] = useState<{question: string; requirement: string}>()
 
   async function refresh() {
@@ -177,7 +166,7 @@ function ProjectRequirements({ project, initialTab, t }: {
     (!filter || JSON.stringify(item).toLowerCase().includes(filter.toLowerCase()))
     && (!category || category === item.category) && (!reviewStatus || reviewStatus === item.review_status)
     && (!risk || risk === item.risk_level))
-  const latestFull = runs.filter(row => !row.payload.request?.requirement_id)
+  const latestFull = runs.filter(row => row.payload.operation !== 'selection' && !row.payload.request?.requirement_id)
     .sort((a,b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0]
   const analysisRun = startedRun ? runs.find(row => row.artifact_id === startedRun) : latestFull
   const analysisPending = (!!startedRun && !analysisRun) || ['QUEUED','ANALYSIS_RUNNING','ANALYSIS_COMPLETED'].includes(analysisRun?.payload.state ?? '')
@@ -185,9 +174,6 @@ function ProjectRequirements({ project, initialTab, t }: {
   const clearAnalysis = analysisPending || analysisFailed
   const analysisRows = clearAnalysis ? [] : requirements
   const analysisQuestions = clearAnalysis ? [] : questions.filter(row => row.payload.resolution_status === 'OPEN')
-  const active = requirements.find(row => row.artifact_id === selected)
-  const finding = active?.payload
-  const currentSource = sources.find(source => source.content.sections?.some(section => section.id === finding?.source_reference))
   const openQuestions = questions.filter(row => row.payload.resolution_status === 'OPEN')
   const questionLinks = Object.fromEntries(requirements.map(row => [row.artifact_id,
     questions.filter(item => item.payload.requirement_ids?.includes(row.artifact_id)).map(item => item.artifact_id)]))
@@ -197,45 +183,7 @@ function ProjectRequirements({ project, initialTab, t }: {
     setHistory(await request(path))
     setHistorySelection(path)
   })
-  const identity = <Input value={actor} onChange={event => setActor(event.target.value)}
-    placeholder={t('Reviewer or owner name', '审核人或负责人姓名')} />
 
-  function choose(row: Artifact) {
-    setSelected(row.artifact_id)
-    setSelectedVersion(row.version)
-    setRevised(row.payload.revised_interpretation ?? '')
-    setInterpretation(row.payload.human_interpretation ?? '')
-    setRule(row.payload.business_rule ?? '')
-    setCriteria(row.payload.acceptance_criteria.join('\n'))
-    setNotes('')
-    setLinkedQuestion(undefined)
-    setReviewModule(row.payload.module ?? 'overview')
-    setDetail(row.payload.detail ?? {})
-  }
-
-  function review(decision: string, rows?: Artifact[]) {
-    const selectedRows = rows ?? (active ? [active] : [])
-    if (!selectedRows.length) return
-    void act(() => request(records + '/reviews', 'POST', selectedRows.map(row => ({
-      requirement_id: row.artifact_id, expected_version: rows ? row.version : selectedVersion, decision, reviewer: actor,
-      ...(!rows ? { revised_interpretation: revised, human_interpretation: interpretation,
-        business_rule: rule, acceptance_criteria: criteria.split('\n').filter(Boolean), notes, detail, module: reviewModule,
-        question_id: decision === 'NEEDS_CLARIFICATION' ? linkedQuestion : undefined } : {}),
-    }))))
-  }
-
-  function saveTargetTables(row: Artifact, tables: TargetTable[]) {
-    void act(() => request(`${records}/requirement/${row.artifact_id}/target-tables`, 'PUT', {
-      expected_version:row.version, reviewer:actor, target_tables:tables,
-    }))
-  }
-
-  function addTargetTable(table: TargetTable) {
-    void act(() => request(records + '/supplements', 'POST', {
-      title: table.name, rule: table.description || table.name, module: 'calculation', author: actor,
-      detail: {target_tables:[table]},
-    }))
-  }
 
   const acceptanceReferences = sources.flatMap(source => (source.content.sections ?? []).map(section => {
     const line = section.id.split(':').at(-1)
@@ -244,18 +192,6 @@ function ProjectRequirements({ project, initialTab, t }: {
       location: `${source.name} · ${t(`Version ${source.version}, extracted text line ${line}`, `v${source.version} · 正文第 ${line} 行`)}`,
     }
   }))
-  function saveAcceptance(changes: {row:Artifact; items:AcceptanceItem[]}[]) {
-    void act(() => request(records + '/acceptance-checklist','PUT',changes.map(({row,items}) => ({
-      requirement_id:row.artifact_id, expected_version:row.version, reviewer:actor, items,
-    }))))
-  }
-  function addAcceptance(item: AcceptanceItem) {
-    void act(() => request(records + '/supplements','POST',{
-      title:item.criterion.slice(0,200), rule:item.criterion, module:'quality', author:actor,
-      detail:{quality_checks:[item]},
-    }))
-  }
-
   function sourcePanel(metadata: boolean) {
     const selectedSource = sources.find(row => row.source_id === sourceSelected && (row.kind === 'METADATA') === metadata)
     const replacement = selectedSource ? `&source_id=${selectedSource.source_id}&expected_version=${selectedSource.version}` : ''
@@ -306,7 +242,11 @@ function ProjectRequirements({ project, initialTab, t }: {
   }
 
   return <>
-    {error && <Alert type="error" message={error} closable onClose={() => setError('')} />}
+    {error && <Alert type="error" message={<span style={{ whiteSpace: 'pre-line' }}>{error}</span>}
+      description={initialTab === 'review' && error.includes(': confirm source fields') ? t(
+        'Saving a clarification records the decision. In AI Analysis → Target Data & Calculation Rules, edit the source mapping or remove the field if it is outside the confirmed scope, then confirm the analysis again.',
+        '保存确认结果只记录答复。请到「AI 分析 → 目标数据与计算规则」编辑字段来源，或删除确认不再交付的字段，然后返回整体确认。',
+      ) : undefined} closable onClose={() => setError('')} />}
     <Tabs activeKey={tab} onChange={setTab} items={[
       { key: 'documents', label: t('Business Requirements', '业务需求'), children: sourcePanel(false) },
       { key: 'metadata', label: t('Data Source Definition', '数据源定义'), children: sourcePanel(true) },
@@ -339,91 +279,15 @@ function ProjectRequirements({ project, initialTab, t }: {
             options={['LOW', 'MEDIUM', 'HIGH'].map(value => ({ value }))} />
         </Space>
         <RequirementModules acceptanceReferences={acceptanceReferences} rows={clearAnalysis ? [] : filtered} questionLinks={questionLinks} questionTitles={Object.fromEntries(questions.map(row => [row.artifact_id, row.payload.question ?? row.artifact_id]))} metadata={clearAnalysis ? [] : metadata} t={t}
-          onOpen={row => { choose(row); showHistory(`${records}/requirement/${row.artifact_id}/versions`) }} />
-      </Space> },
-      { key: 'review', label: t('Requirement Review', '需求审核'), children: <Space direction="vertical" style={{ width: '100%' }}>
-        {identity}
-        <details><summary>{t('Add missing requirement', '补充缺失需求')}</summary>
-          <Space wrap>
-            <Input value={supplementTitle} onChange={event => setSupplementTitle(event.target.value)} placeholder={t('Requirement title', '需求标题')} />
-            <Select value={supplementModule} onChange={setSupplementModule}
-              options={modules.map(([value, en, zh]) => ({value,label:t(en,zh)}))} />
-            <Input.TextArea value={supplementRule} onChange={event => setSupplementRule(event.target.value)} placeholder={t('Confirmed input from reviewer', '人工补充内容')} />
-            <Button disabled={busy || !actor.trim() || !supplementTitle.trim() || !supplementRule.trim()}
-              onClick={() => void act(async () => {
-                const row = await request<Artifact>(records + '/supplements', 'POST', {
-                  title:supplementTitle, rule:supplementRule, module:supplementModule, author:actor,
-                })
-                choose(row); setSupplementTitle(''); setSupplementRule('')
-              })}>{t('Save supplement', '保存补充需求')}</Button>
-          </Space>
-        </details>
-        <RequirementModules acceptanceReferences={acceptanceReferences} onSaveAcceptance={saveAcceptance} onAddAcceptance={addAcceptance} rows={requirements} questionLinks={questionLinks} questionTitles={Object.fromEntries(questions.map(row => [row.artifact_id, row.payload.question ?? row.artifact_id]))} metadata={metadata} t={t} onOpen={choose}
-          onApprove={rows => review('APPROVED', rows)} onSaveTables={saveTargetTables} onAddTable={addTargetTable} disabled={busy || !actor.trim()} />
-        {active && active.version !== selectedVersion && <Alert type="warning"
-          message={t('A newer version is available. Reload it before editing.', '已有更新版本，请重新加载后编辑。')}
-          action={<Button onClick={() => choose(active)}>{t('Reload version', '重新加载版本')}</Button>} />}
-        {finding && active && <Row gutter={[12, 12]}>
-          <Col xs={24} lg={8}><Card title={t('Source evidence', '原文依据')}>
-            <p><Tag>{(finding.origin === 'HUMAN_SUPPLEMENT' ? t('Human supplement', '人工补充') : t('Original requirement', '原文需求'))}</Tag> <code>{finding.source_reference}</code></p>
-            {Object.entries(finding.supplements ?? {}).map(([key, value]) => <p key={key}><Tag>{t('Operator evidence', '用户补充证据')}</Tag>{key}: {value}</p>)}<p><mark>{finding.source_text}</mark></p>
-            {currentSource && <details><summary>{currentSource.name}</summary>
-              <pre style={{ whiteSpace: 'pre-wrap' }}>{currentSource.content.text}</pre>
-            </details>}
-          </Card></Col>
-          <Col xs={24} lg={8}><Card title={t('AI interpretation', 'AI 理解')}>
-            <Tag>{({
-              EXPLICIT: t('Explicit', '已明确'), AI_SUGGESTION: t('AI suggestion', 'AI 建议'),
-              NEEDS_CONFIRMATION: t('Needs confirmation', '待确认'), CONFIRMED: t('Confirmed', '已确认'),
-              REMOVED: t('Removed', '已移除'),
-            })[finding.analysis_status as 'EXPLICIT'] ?? finding.review_status}</Tag>
-            {!!finding.missing_fields?.length && <Alert type="warning" message={t('Unverified source fields', '未核实的源字段')}
-              description={finding.missing_fields.join(', ')} />}
-            {!!finding.ambiguous_fields?.length && <Alert type="warning" message={t('Ambiguous source fields', '有歧义的源字段')}
-              description={finding.ambiguous_fields.join(', ')} />}
-            <p>{finding.ai_interpretation}</p>
-            {finding.revised_interpretation && <p><Tag>{t('Human revision', '人工修订')}</Tag>{finding.revised_interpretation}</p>}
-            {Object.values(finding.clarification_answers ?? {}).map((answer, index) =>
-              <p key={index}><Tag>{t('Clarification answer', '澄清答复')}</Tag>{answer}</p>)}
-            <details><summary>{t('Structured analysis', '结构化分析')}</summary>
-              <pre style={{ whiteSpace: 'pre-wrap' }}>{format(finding)}</pre>
-            </details>
-            <Space wrap>
-
-              <Button onClick={() => showHistory(`${records}/requirement/${active.artifact_id}/versions`)}>
-                {t('Review history', '审核历史')}
-              </Button>
-            </Space>
-            {!!questionLinks[active.artifact_id]?.length && <Button onClick={() => {
-              setFocusedQuestion(active.artifact_id); setTab('questions')
-            }}>{t('View linked clarifications', '查看关联待确认事项')}</Button>}
-            {finding.origin !== 'HUMAN_SUPPLEMENT' && <AIExecutionCostPanel key={active.artifact_id} project={project} draftScope={active.artifact_id}
-              context={{ requirement_id: active.artifact_id }} t={t} onExecuted={() => void refresh()} />}
-          </Card></Col>
-          <Col xs={24} lg={8}><Card title={t('Human review', '人工审核')}>
-            <Space direction="vertical" style={{ width: '100%' }}>
-              <Select aria-label={t('Module', '模块')} value={reviewModule} onChange={setReviewModule}
-                options={modules.map(([value, en, zh]) => ({ value, label: t(en, zh) }))} />
-              <DetailEditor key={active.artifact_id} module={reviewModule} value={detail} change={setDetail} t={t} />
-              <Input.TextArea value={interpretation} onChange={e => setInterpretation(e.target.value)} placeholder={t('Human interpretation', '人工理解')} />
-              <Input.TextArea value={revised} onChange={e => setRevised(e.target.value)} placeholder={t('Revised AI interpretation', '修订 AI 理解')} />
-              <Input.TextArea value={rule} onChange={e => setRule(e.target.value)} placeholder={t('Business rule', '业务规则')} />
-              <Input.TextArea value={criteria} onChange={e => setCriteria(e.target.value)} placeholder={t('Acceptance criteria, one per line', '验收标准，每行一条')} />
-              <Input.TextArea value={notes} onChange={e => setNotes(e.target.value)} placeholder={t('Review notes', '审核意见')} />
-              <Select allowClear value={linkedQuestion} onChange={setLinkedQuestion}
-                placeholder={t('Link an open clarification', '关联待确认事项')}
-                options={openQuestions.map(item => ({ value: item.artifact_id, label: item.payload.question }))} />
-              <Space wrap>
-                <Button type="primary" disabled={busy || !actor} onClick={() => review('APPROVED')}>{t('Approve', '确认')}</Button>
-                <Button disabled={busy || !actor} onClick={() => review('NEEDS_CLARIFICATION')}>{t('Needs clarification', '待确认')}</Button>
-                <Button danger disabled={busy || !actor} onClick={() => review('REJECTED')}>{t('Reject', '拒绝')}</Button>
-              </Space>
-            </Space>
-          </Card></Col>
-        </Row>}
+          onOpen={row => showHistory(`${records}/requirement/${row.artifact_id}/versions`)}
+          disabled={busy}
+          overallConfirmed={workflowState === 'BASELINE_LOCKED'}
+          onSaveTables={(row, target_tables: TargetTable[]) => void act(() => request(
+            `${records}/requirement/${row.artifact_id}/target-tables`, 'PUT',
+            { expected_version: row.version, target_tables },
+          ))} />
       </Space> },
       { key: 'questions', label: t('Clarification Center', '待确认事项'), children: <Space direction="vertical" style={{ width: '100%' }}>
-        {identity}
         <Space wrap>
           <Tag color="orange">{t('Needs confirmation', '待确认')} {openQuestions.length}</Tag>
           <Tag color="green">{t('Confirmed', '已确认')} {questions.filter(row => row.payload.resolution_status === 'RESOLVED').length}</Tag>
@@ -446,11 +310,11 @@ function ProjectRequirements({ project, initialTab, t }: {
               </Row>
             </details>) : <p>{t('No content changes', '暂无内容变更')}</p>}
             <Space>
-              <Button type="primary" disabled={busy || !actor.trim()} onClick={() => void act(() => request(
-                `${records}/run/${run.artifact_id}/proposal`, 'POST', {reviewer:actor, action:'APPLY'},
+              <Button type="primary" disabled={busy} onClick={() => void act(() => request(
+                `${records}/run/${run.artifact_id}/proposal`, 'POST', {action:'APPLY'},
               ))}>{t('Apply proposal', '确认并应用更新')}</Button>
-              <Button disabled={busy || !actor.trim()} onClick={() => void act(() => request(
-                `${records}/run/${run.artifact_id}/proposal`, 'POST', {reviewer:actor, action:'DISMISS'},
+              <Button disabled={busy} onClick={() => void act(() => request(
+                `${records}/run/${run.artifact_id}/proposal`, 'POST', {action:'DISMISS'},
               ))}>{t('Dismiss proposal', '忽略更新')}</Button>
             </Space>
           </Card>
@@ -470,27 +334,16 @@ function ProjectRequirements({ project, initialTab, t }: {
             `## ${row.payload.question}\n\n- ID: ${row.artifact_id}\n- Module: ${row.payload.module}\n- Category: ${row.payload.decision_type}\n- Impact: ${row.payload.business_impact}\n- Requirement IDs: ${row.payload.requirement_ids?.join(', ')}\n- Status: ${row.payload.resolution_status}\n- Answer: ${row.payload.answer ?? ''}\n`
           ).join('\n'))}>{t('Export Markdown', '导出 Markdown')}</Button>
         </Space>
-        {focusedQuestion && <Button onClick={() => setFocusedQuestion(undefined)}>{t('Show all clarifications', '显示全部待确认事项')}</Button>}
-        {questions.filter(row => row.payload.resolution_status !== 'SUPERSEDED' && (!focusedQuestion || row.payload.requirement_ids?.includes(focusedQuestion)) && (!blocking || row.payload.blocking) && (!risk || row.payload.risk_level === risk)
+        {questions.filter(row => row.payload.resolution_status !== 'SUPERSEDED' && (!blocking || row.payload.blocking) && (!risk || row.payload.risk_level === risk)
           && (!questionType || row.payload.decision_type === questionType) && (!questionModule || row.payload.module === questionModule)
           && (!questionStatus || row.payload.resolution_status === questionStatus)).map(row =>
           <Card size="small" key={row.artifact_id} title={row.payload.question}>
-            <Tag>{row.payload.resolution_status === 'OPEN' ? t('Needs confirmation','待确认') :
-              row.payload.resolution_status === 'REMOVED' ? t('Removed','已移除') : t('Confirmed','已确认')}</Tag>
-            <Tag>{row.payload.risk_level}</Tag>
-            {!row.payload.blocking && row.payload.resolution_status === 'OPEN' && <Tag>
-              {row.payload.follow_up_stage === 'TECHNICAL_DESIGN' ? t('Technical design', '技术方案阶段') : t('Development review', '研发阶段')}
-            </Tag>}
-            <Tag>{row.payload.decision_type}</Tag><Tag>{row.payload.module}</Tag>{row.payload.blocking && <Tag color="error">{t('Blocking', '阻塞')}</Tag>}
             <p>{row.payload.reason} · {row.payload.business_impact}</p>
-            {row.payload.owner && <p>{t('Owner', '负责人')} · {row.payload.owner}</p>}
+            {row.payload.owner && row.payload.owner !== 'Local reviewer' && <p>{t('Owner', '负责人')} · {row.payload.owner}</p>}
             {!!row.payload.fields?.length && <p>{t('Fields', '字段')} · {row.payload.fields.join(', ')}</p>}
             {!!row.payload.metrics?.length && <p>{t('Metrics', '指标')} · {row.payload.metrics.join(', ')}</p>}
             <details><summary>{t('Linked requirements and evidence', '关联需求和原文依据')}</summary>
-              {row.payload.requirement_ids?.map(id => <p key={id}><Button type="link" onClick={() => {
-                const requirement = requirements.find(item => item.artifact_id === id)
-                if (requirement) { choose(requirement); setTab('review') }
-              }}>{requirements.find(item => item.artifact_id === id)?.payload.title ?? id}</Button></p>)}
+              {row.payload.requirement_ids?.map(id => <p key={id}><Button type="link" onClick={() => showHistory(`${records}/requirement/${id}/versions`)}>{requirements.find(item => item.artifact_id === id)?.payload.title ?? id}</Button></p>)}
               {row.payload.evidence?.map((item, index) => <blockquote key={index}>{item.text} <code>{item.reference}</code></blockquote>)}
             </details>
             {!!row.payload.suggested_options?.length && <p>{t('Options', '可选方案')} · {row.payload.suggested_options.join(' / ')}</p>}
@@ -503,13 +356,13 @@ function ProjectRequirements({ project, initialTab, t }: {
                 }} style={{width:'100%',marginBottom:8}} />}
             <Input value={answers[row.artifact_id] ?? row.payload.answer}
               onChange={event => setAnswers({ ...answers, [row.artifact_id]: event.target.value })} placeholder={t('Answer', '答复')} />
-            <Button disabled={!actor || !answers[row.artifact_id]?.trim() || busy || row.payload.resolution_status === 'SUPERSEDED'} onClick={() => void act(() => request(
+            <Button disabled={!(answers[row.artifact_id] ?? row.payload.answer)?.trim() || busy || row.payload.resolution_status === 'SUPERSEDED'} onClick={() => void act(() => request(
               `${records}/question/${row.artifact_id}`, 'PATCH',
-              { expected_version: row.version, owner: actor, answer: answers[row.artifact_id] },
+              { expected_version: row.version, answer: answers[row.artifact_id] ?? row.payload.answer },
             ))}>{t('Save resolution', '保存确认结果')}</Button>
-            <Button danger disabled={!actor.trim() || !answers[row.artifact_id]?.trim() || busy}
+            <Button danger disabled={!(answers[row.artifact_id] ?? row.payload.answer)?.trim() || busy}
               onClick={() => void act(() => request(`${records}/question/${row.artifact_id}`, 'PATCH', {
-                expected_version:row.version, owner:actor, answer:answers[row.artifact_id], disposition:'REMOVED',
+                expected_version:row.version, answer:answers[row.artifact_id] ?? row.payload.answer, disposition:'REMOVED',
               }))}>{t('Mark not applicable', '标记为不适用')}</Button>
             {row.payload.resolution_status === 'RESOLVED' && <div>
               <Select placeholder={t('Prepare a scoped update', '选择要局部更新的分析对象')} style={{width:'100%',marginTop:8}}
@@ -523,10 +376,12 @@ function ProjectRequirements({ project, initialTab, t }: {
             </div>}
           </Card>)}
                 <Space direction="vertical" style={{ width: '100%' }}>
-        <Button disabled={!actor || busy || !requirements.some(row => row.payload.review_status !== 'REJECTED')
+        {workflowState === 'BASELINE_LOCKED' && <Alert type="success" showIcon
+          message={t('Analysis confirmed. The saved version is available to development.', '分析已整体确认，研发模块可使用已保存的版本。')} />}
+        <Button disabled={busy || workflowState === 'BASELINE_LOCKED' || !requirements.some(row => row.payload.review_status !== 'REJECTED')
           || openQuestions.some(row => row.payload.blocking)}
           onClick={() => void act(() => request(records + '/review-completion', 'POST', {
-          approver: actor, overall: true, requirement_versions: Object.fromEntries(requirements.map(row => [row.artifact_id, row.version])),
+          overall: true, requirement_versions: Object.fromEntries(requirements.map(row => [row.artifact_id, row.version])),
         }))}>{t('Confirm complete analysis', '整体确认分析')}</Button>
         <Button onClick={() => void act(async () => {
           const data = await request<{ markdown: string }>(records + '/specification/current')
@@ -553,7 +408,7 @@ function ProjectRequirements({ project, initialTab, t }: {
       { key: 'usage', label: t('AI Usage & Cost', 'AI 用量与费用'), children: <AIUsage project={project} t={t} /> },
       { key: 'workflow', label: t('Workflow History', '工作流历史'), children: runs.map(row =>
         <Card key={row.artifact_id} size="small" title={row.payload.error === 'Output truncated' ? 'TRUNCATED' : row.payload.state}>
-          <p>{row.artifact_id}</p>{row.payload.error && <Alert type="error" message={row.payload.error} />}
+          <p>{row.payload.operation === 'selection' && <Tag>{t('Technology selection', '技术选型')}</Tag>}{row.artifact_id}</p>{row.payload.error && <Alert type="error" message={row.payload.error} />}
           <Button onClick={() => showHistory(`${records}/run/${row.artifact_id}/versions`)}>{t('Execution history', '执行历史')}</Button>
         </Card>) },
     ].filter(item => allowedTabs.includes(item.key))} tabBarStyle={allowedTabs.length === 1 ? { display: 'none' } : undefined} />

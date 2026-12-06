@@ -25,8 +25,8 @@ async function ai<T>(path: string, method = 'GET', body?: object): Promise<T> {
   return data
 }
 
-export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarted, draftScope = 'full' }: {
-  project: string; context: object; t: Translate; onExecuted: () => void; onStarted?: (runId: string) => void; draftScope?: string
+export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarted, draftScope = 'full', fixedContext = false }: {
+  project: string; context: object; t: Translate; onExecuted: () => void; onStarted?: (runId: string) => void; draftScope?: string; fixedContext?: boolean
 }) {
   const prefix = `/projects/${project}`
   const [options, setOptions] = useState<Price[]>([])
@@ -42,7 +42,8 @@ export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarte
   const [error, setError] = useState('')
   const [enabled, setEnabled] = useState(false)
   const signature = JSON.stringify(context)
-  const planKey = JSON.stringify([prefix, signature, model, thinking, scope, attempts, output])
+  const contextScope = fixedContext ? 'focused' : scope
+  const planKey = JSON.stringify([prefix, signature, model, thinking, contextScope, attempts, output])
   const plan = estimate?.key === planKey ? estimate.plan : undefined
 
   useEffect(() => {
@@ -58,11 +59,11 @@ export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarte
     let active = true
     const timer = setTimeout(() => {
       ai<Plan>(prefix + '/preflight', 'POST', {
-        ...JSON.parse(signature), model, thinking, scope, attempts, max_output: output,
+        ...JSON.parse(signature), model, thinking, scope:contextScope, attempts, max_output: output,
       }).then(value => { if (active) setEstimate({ key: planKey, plan: value }) }).catch(err => { if (active) setError(err.message) })
     }, 250)
     return () => { active = false; clearTimeout(timer) }
-  }, [prefix, signature, model, thinking, scope, attempts, output, enabled])
+  }, [prefix, signature, model, thinking, contextScope, attempts, output, enabled])
 
   useEffect(() => {
     if (!execution || !['QUEUED', 'RUNNING'].includes(execution.status)) return
@@ -108,8 +109,8 @@ export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarte
           options={[{ value: 'disabled', label: t('Thinking disabled', '关闭推理') },
             { value: 'enabled', label: t('Thinking enabled', '开启推理') },
             { value: 'provider_default', label: t('Provider default', '供应商默认') }]} />
-        <Select aria-label={t('Context scope', '上下文范围')} value={scope} onChange={setScope}
-          options={[{ value: 'focused', label: t('Focused', '聚焦上下文') }, { value: 'full', label: t('Full', '完整上下文') }]} />
+        {!fixedContext && <Select aria-label={t('Context scope', '上下文范围')} value={scope} onChange={setScope}
+          options={[{ value: 'focused', label: t('Focused', '聚焦上下文') }, { value: 'full', label: t('Full', '完整上下文') }]} />}
         <label>{t('Max output tokens', '最大输出 Token')} <InputNumber min={128} max={32768} value={output} onChange={value => value && setOutput(value)} /></label>
         <label>{t('Max attempts', '最多请求次数')} <InputNumber min={1} max={4} value={attempts} onChange={value => value && setAttempts(value)} /></label>
       </Space>

@@ -15,9 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .analysis import PROMPT_VERSION, GatewayError, analysis_messages
+from .development import stage_rows
 from .models import AIConfiguration, AIExecutionPlan, AIUsageEvent
 from .projects import find_project, get_session
-from .review import AnalysisRequest, append, build_context, latest
+from .review import AnalysisRequest, append, build_context, development_input, latest
+from .selection import Environment, metadata_context, selection_context, selection_messages
+from . import selection
 from .schemas import utc_timestamp
 
 router = APIRouter(prefix="/api/ai", tags=["AI governance"])
@@ -64,6 +67,9 @@ class Price(BaseModel):
 
 
 class Preflight(AnalysisRequest):
+    operation: Literal["requirements", "selection"] = "requirements"
+    language: Literal["en", "zh"] = "en"
+    selection_version: int | None = Field(default=None, ge=0)
     model: str | None = Field(default=None, max_length=100)
     thinking: Literal["disabled", "enabled", "provider_default"] = "disabled"
     scope: Literal["full", "focused"] = "focused"
@@ -157,29 +163,60 @@ def build_plan(db, project, body):
     price = current_price(db, provider, model)
     if body.thinking != "provider_default" and (provider != "deepseek" or not price["thinking_supported"]):
         raise HTTPException(422, "Selected provider or model does not support explicit thinking mode")
-    graph_input, inputs, options = build_context(db, project, AnalysisRequest.model_validate(body.model_dump()), body.scope)
-    messages = analysis_messages(**graph_input)
+    stage = body.operation
+    prompt_version, schema, validator = PROMPT_VERSION, SCHEMA, VALIDATOR
+    if stage == "selection":
+        snapshot = development_input(project.id, db)
+        current = stage_rows(db, project.id).get("selection")
+        revision = current.version if current else 0
+        if body.selection_version is not None and body.selection_version != revision:
+            raise HTTPException(409, "Selection draft changed. Reload before generating.")
+        technology = current.payload["content"].get("technology") if current else None
+        environment = Environment.model_validate((technology or {}).get("environment", {})).model_dump()
+        context = selection_context(snapshot, environment, body.language, metadata_context(db, project.id, snapshot))
+        affected = current.payload.get("reassessment_dimensions", []) if current else []
+        manual = current.payload.get("manual_technologies", {}) if current else {}
+        if technology and (affected or manual):
+            context["reassessment"] = {
+                "affected_dimensions": affected, "operator_technologies": manual,
+                "saved_choices": [{key: choice[key] for key in ("dimension", "state", "technology")}
+                                  for choice in technology["choices"]],
+                "resolutions": [{"question": issue["question"], "answer": issue["resolution"]}
+                                for issue in technology["issues"] if issue.get("resolution")],
+            }
+        graph_input = {"selection": context}
+        messages = selection_messages(context)
+        inputs = {"sources": [], "analysis_version_id": str(snapshot["analysis_version_id"]),
+                  "analysis_version": snapshot["version"], "selection_version": revision}
+        options = {}
+        prompt_version, schema, validator = selection.PROMPT_VERSION, selection.SCHEMA_VERSION, selection.VALIDATOR_VERSION
+        if len(messages[1]) > 250_000:
+            raise HTTPException(413, "Selection context exceeds 250,000 characters")
+    else:
+        graph_input, inputs, options = build_context(db, project, AnalysisRequest.model_validate(body.model_dump()), body.scope)
+        messages = analysis_messages(**graph_input)
     breakdown = {"prompt": len(messages[0].encode()), **{
         key: len(json.dumps(value, ensure_ascii=False).encode()) for key, value in graph_input.items()
     }}
     upper_input = sum(breakdown.values()) + 128
-    estimate_output = min(body.max_output, 6000 if body.requirement_id is None else 900)
+    estimate_output = min(body.max_output, 2400 if stage == "selection" else 6000 if body.requirement_id is None else 900)
     # The last accepted full demo used 3,350 input tokens; structured JSON
     # and Chinese prose were underestimated by the former four-byte heuristic.
     estimate_input = (upper_input + 2) // 3
-    stage = "requirements"
     budget, project_left, stage_left, requests = balances(db, project.id, stage)
     reserve = cost(price, upper_input, 0, body.max_output) * body.attempts
     estimated = cost(price, estimate_input, 0, estimate_output)
-    key = digest([messages, inputs, provider, endpoint, model, body.thinking, body.max_output, PROMPT_VERSION, SCHEMA, VALIDATOR])
+    cache_inputs = {key: val for key, val in inputs.items() if key != "selection_version"}
+    key = digest([messages, cache_inputs, provider, endpoint, model, body.thinking, body.max_output, prompt_version, schema, validator])
     cached = next((row for row in plans_for(db, project.id) if row.payload["context_digest"] == key
                    and row.status == "SUCCESS" and row.result and row.result.get("findings")), None)
     if cached:
         reserve = D(0)
     return {
-        "operation": "Requirement Re-analysis" if body.requirement_id else "Requirement Analysis",
+        "operation": "Technology Selection" if stage == "selection" else
+                     "Requirement Re-analysis" if body.requirement_id else "Requirement Analysis",
         "stage": stage, "provider": provider, "endpoint": endpoint, "model": model, "thinking": body.thinking,
-        "context_digest": key, "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA, "validator_version": VALIDATOR,
+        "context_digest": key, "prompt_version": prompt_version, "schema_version": schema, "validator_version": validator,
         "request": options, "inputs": inputs["sources"], "artifact_versions": inputs, "graph_input": graph_input, "scope": body.scope,
         "settings": body.model_dump(mode="json"), "price": price, "pricing_version": price["version"],
         "estimated_input": estimate_input, "estimated_output": estimate_output, "max_output": body.max_output,
@@ -214,7 +251,7 @@ def execute(project_id: UUID, plan_id: UUID, body: Confirm, request: Request, db
         if utc_timestamp(plan.expires_at) <= now():
             raise HTTPException(409, "Execution plan expired")
         current = build_plan(db, project, Preflight.model_validate(plan.payload["settings"]))
-        for key in ("context_digest", "pricing_version", "cache_source"):
+        for key in ("context_digest", "pricing_version", "cache_source", "artifact_versions"):
             if current[key] != plan.payload[key]:
                 raise HTTPException(409, "Execution plan changed. Run preflight again.")
         if current["budget_blocked"]:
@@ -223,7 +260,8 @@ def execute(project_id: UUID, plan_id: UUID, body: Confirm, request: Request, db
             raise HTTPException(503, "LLM credentials or model are missing")
         if any(row.payload["state"] in {"QUEUED", "ANALYSIS_RUNNING"} for row in latest(db, project_id, "run")):
             raise HTTPException(409, "An analysis is already in progress")
-        run = append(db, project_id, "run", {"state": "QUEUED", "inputs": current["inputs"],
+        selection_run = ({**current["artifact_versions"], "operation": "selection"} if current["stage"] == "selection" else {})
+        run = append(db, project_id, "run", {**selection_run, "state": "QUEUED", "inputs": current["inputs"],
                      "request": current["request"], "graph_input": current["graph_input"],
                      "thread_id": str(project_id), "plan_id": str(plan.id)})
         plan.run_id = run.artifact_id
@@ -314,7 +352,7 @@ def input_matches(db, project, payload):
         current = build_plan(db, project, Preflight.model_validate(payload["settings"]))
     except HTTPException:
         return False
-    return all(current[field] == payload[field] for field in ("context_digest", "pricing_version"))
+    return all(current[field] == payload[field] for field in ("context_digest", "pricing_version", "artifact_versions"))
 
 
 class ExecutionControl:

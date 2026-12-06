@@ -60,12 +60,13 @@ function Diagram({ edges }: { edges: NonNullable<Detail['relationships']> }) {
   return <div style={{ maxWidth: 640 }} dangerouslySetInnerHTML={{ __html: svg }} />
 }
 
-export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, onApprove, disabled, questionLinks = {}, questionTitles = {}, onSaveTables, onAddTable, onSaveAcceptance, onAddAcceptance, acceptanceReferences }: {
+export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, onApprove, disabled, questionLinks = {}, questionTitles = {}, onSaveTables, onAddTable, onSaveAcceptance, onAddAcceptance, acceptanceReferences, overallConfirmed = false }: {
   rows: T[]; metadata: Metadata[]; t: Translate; onOpen: (row: T) => void
   onApprove?: (rows: T[]) => void; disabled?: boolean; questionLinks?: Record<string, string[]>; questionTitles?: Record<string, string>
   onSaveTables?: (row: T, tables: TargetTable[]) => void; onAddTable?: (table: TargetTable) => void
   onSaveAcceptance?: (changes: {row:T; items:AcceptanceItem[]}[]) => void
   onAddAcceptance?: (item:AcceptanceItem) => void
+  overallConfirmed?: boolean
   acceptanceReferences?: AcceptanceReference[]
 }) {
   const [module, setModule] = useState<string>('overview')
@@ -116,7 +117,7 @@ export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, 
           {!!edges.length && <Diagram edges={edges} />}
         </>}
         {module === 'calculation' && <CalculationPanel rows={current} t={t} onOpen={onOpen}
-          onApprove={onApprove} disabled={disabled} questionLinks={questionLinks} questionTitles={questionTitles} onSaveTables={onSaveTables} onAddTable={onAddTable} />}
+          onApprove={onApprove} disabled={disabled} questionLinks={questionLinks} questionTitles={questionTitles} onSaveTables={onSaveTables} onAddTable={onAddTable} overallConfirmed={overallConfirmed} />}
         {module === 'overview' && (overviewItems.length ? overviewItems.map(row => {
           const detail = row.payload.detail
           const summary = detail?.business_summary
@@ -201,9 +202,10 @@ function mappingName(kind: string | undefined, t: Translate) {
   })[kind as 'DIRECT'] ?? t('To confirm', '待确认')
 }
 
-function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled, questionLinks, questionTitles, onSaveTables, onAddTable }: {
+function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled, questionLinks, questionTitles, onSaveTables, onAddTable, overallConfirmed }: {
   rows: T[]; t: Translate; onOpen: (row: T) => void; onApprove?: (rows: T[]) => void; disabled?: boolean
   questionLinks: Record<string, string[]>; questionTitles: Record<string, string>
+  overallConfirmed: boolean
   onSaveTables?: (row: T, tables: TargetTable[]) => void; onAddTable?: (table: TargetTable) => void
 }) {
   type Field = Calculation & { id: string; row: T }
@@ -222,7 +224,8 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
   const visible = named.filter(item => [item.table.name, item.table.dataset].join(' ').toLowerCase().includes(search.toLowerCase()))
   const active = visible.find(item => item.id === selection) ?? visible[0]
   const table = active?.table
-  const countApproved = (target: TargetTable) => target.mappings.filter(field => field.review_status === 'APPROVED').length
+  const isApproved = (value: { review_status?: string }) => overallConfirmed || value.review_status === 'APPROVED'
+  const countApproved = (target: TargetTable) => target.mappings.filter(isApproved).length
   const fields: Field[] = active ? active.table.mappings.map((field, index) => ({
     ...field, row: active.row, id: field.id ?? `${active.id}:${index}`,
   })) : []
@@ -252,7 +255,7 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
     <Space wrap style={{marginBottom:14}}>
       <Tag>{t('Target tables', '目标表')} {named.length}</Tag>
       <Tag>{t('Fields', '字段')} {named.reduce((sum, item) => sum + item.table.mappings.length, 0)}</Tag>
-      <Tag>{t('Approved tables', '已审核表')} {named.filter(item => item.table.review_status === 'APPROVED').length}/{named.length}</Tag>
+      <Tag>{t('Approved tables', '已审核表')} {named.filter(item => isApproved(item.table)).length}/{named.length}</Tag>
       {onAddTable && <Button disabled={disabled} onClick={() => { select('new'); setTableDraft(blankTable()) }}>{t('Add table', '新增目标表')}</Button>}
     </Space>
     <div className="target-workspace">
@@ -272,12 +275,17 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
           {key:'key', label:t('Business key', '业务唯一键'), children:table.unique_key?.join(', ') || missing},
           {key:'description', label:t('Description', '数据说明'), children:table.description || missing},
           {key:'dependencies', label:t('Table dependencies', '表间依赖'), children:table.dependencies?.join(', ') || '—'},
-          {key:'review', label:t('Table review', '表级审核'), children:<>{status(table.review_status ?? 'PENDING_REVIEW')} · {countApproved(table)}/{table.mappings.length}{table.ai_suggestion && <Tag>{t('AI suggestion', 'AI 建议')}</Tag>}</>},
+          {key:'review', label:t('Table review', '表级审核'), children:<>{status(isApproved(table) ? 'APPROVED' : table.review_status ?? 'PENDING_REVIEW')} · {countApproved(table)}/{table.mappings.length}{table.ai_suggestion && <Tag>{t('AI suggestion', 'AI 建议')}</Tag>}</>},
         ]} />
         {onSaveTables && <Space wrap>
           <Button disabled={disabled} onClick={() => setTableDraft(table)}>{t('Edit table', '编辑目标表')}</Button>
-          <Button disabled={disabled || !table.mappings.length || countApproved(table) !== table.mappings.length || table.review_status === 'APPROVED'}
-            onClick={() => saveTable({...table, review_status:'APPROVED'})}>{t('Approve table', '确认目标表')}</Button>
+          <Popconfirm title={t('Confirm this table and all its fields?', '确认当前目标表及其全部字段？')}
+            onConfirm={() => saveTable({...table, review_status:'APPROVED',
+              mappings: table.mappings.map(item => ({...item, review_status:'APPROVED'}))})}>
+            <Button disabled={disabled || !table.mappings.length || isApproved(table)}>
+              {t('Approve table and fields', '确认目标表及字段')}
+            </Button>
+          </Popconfirm>
           <Popconfirm title={t('Delete this target table?', '删除此目标表？')} onConfirm={() =>
             onSaveTables(active.row, (active.row.payload.detail?.target_tables ?? []).filter(item => item.id !== table.id))}>
             <Button danger disabled={disabled}>{t('Delete table', '删除目标表')}</Button>
@@ -302,7 +310,11 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
           { title: t('Mapping method', '映射方式'), width: '12%', render: (_, item) => mappingName(item.source_type, t) },
           { title: t('Calculation rule', '计算规则'), width: '18%', responsive: ['sm'], render: (_, item) =>
             <>{expression(item)}{ruleLinks(item)}</> },
-          { title: t('Review status', '审核状态'), width: '10%', render: (_, item) => status(item.review_status ?? 'PENDING_REVIEW') },
+          { title: t('Review status', '审核状态'), width: '10%', render: (_, item) =>
+            onSaveTables && !isApproved(item)
+              ? <Button type="link" size="small" disabled={disabled}
+                  onClick={() => setFieldId(item.id)}>{status(item.review_status ?? 'PENDING_REVIEW')}</Button>
+              : status(isApproved(item) ? 'APPROVED' : item.review_status ?? 'PENDING_REVIEW') },
         ]} />
     </section>
     <section>
@@ -374,7 +386,7 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
           </>},
           {key:'issues', label:t('Linked questions', '关联问题'), children:questionLinks[field.row.artifact_id]?.length ?
             <ul>{questionLinks[field.row.artifact_id].map(id => <li key={id}>{questionTitles[id] || id}</li>)}</ul> : na},
-          {key:'review', label:t('Review status', '审核状态'), children:<>{status(field.review_status ?? 'PENDING_REVIEW')}{field.ai_suggestion && <Tag>{t('AI suggestion', 'AI 建议')}</Tag>}</>},
+          {key:'review', label:t('Review status', '审核状态'), children:<>{status(isApproved(field) ? 'APPROVED' : field.review_status ?? 'PENDING_REVIEW')}{field.ai_suggestion && <Tag>{t('AI suggestion', 'AI 建议')}</Tag>}</>},
         ]} />
         <Space wrap style={{ marginTop: 16 }}>
           <Button onClick={() => { onOpen(field.row); setFieldId(undefined) }}>
@@ -384,7 +396,7 @@ function CalculationPanel<T extends Item>({ rows, t, onOpen, onApprove, disabled
             <Button disabled={disabled} onClick={() => {
               const {row, ...value} = field; setFieldDraft(value)
             }}>{t('Edit field', '编辑字段')}</Button>
-            <Button type="primary" disabled={disabled || field.review_status === 'APPROVED'} onClick={() => {
+            <Button type="primary" disabled={disabled || isApproved(field)} onClick={() => {
               const {row, ...value} = field; saveField({...value, review_status:'APPROVED'})
             }}>{t('Approve field', '确认字段')}</Button>
             <Popconfirm title={t('Delete this field?', '删除此字段？')} onConfirm={() => {

@@ -15,12 +15,17 @@ import { api, Project, ProjectInput, Revision, Status, statuses } from './api'
 import 'antd/dist/reset.css'
 import './style.css'
 import { BudgetEditor, ModelPricing } from './AICost'
+import { Development } from './Development'
 import { LLMSettings, Requirements } from './Requirements'
 
 const navigation = [
   [FileTextOutlined, 'Requirement Input', '需求输入', 'documents'],
   [ThunderboltOutlined, 'AI Analysis', 'AI 分析', 'analysis'],
   [AuditOutlined, 'Human Review', '人工审核', 'review'],
+  [ApartmentOutlined, 'Technology Selection', '技术选型设计', 'selection'],
+  [FileTextOutlined, 'Technical Design', '技术方案生成', 'design'],
+  [CodeOutlined, 'Code Generation', '代码生成', 'code'],
+  [AuditOutlined, 'Test Plan Generation', '测试方案生成', 'tests'],
   [BarChartOutlined, 'AI Usage & Cost', 'AI 用量与费用', 'usage'],
   [HistoryOutlined, 'Workflow History', '工作流历史', 'workflow'],
 ] as const
@@ -101,13 +106,21 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
   const language = <Segmented value={chinese ? '中文' : 'English'} options={['English', '中文']}
     onChange={value => setChinese(value === '中文')} />
 
+  function menuItem([Icon, key, label]: typeof navigation[number]) {
+    return { key, icon: <Icon aria-hidden="true" />, label:t(key,label) }
+  }
+
   return <Layout className="workbench">
     <Layout.Sider width={238} breakpoint="md" collapsedWidth={56}>
       <div className="brand"><span className="brand-icon"><DatabaseOutlined /></span>
         <div><strong>Data Copilot</strong><small>{t('Engineering workspace', '数据工程工作台')}</small></div>
       </div>
       <Menu theme="dark" mode="inline" selectedKeys={[page]} onClick={({ key }) => setPage(key)}
-        items={navigation.map(([Icon, key, label]) => ({ key, icon: <Icon aria-hidden="true" />, label: t(key, label) }))} />
+        items={[
+          {type:'group', label:t('Requirement Analysis', '需求分析'), children:navigation.slice(0,3).map(menuItem)},
+          {type:'group', label:t('Design and Development', '技术设计与研发'), children:navigation.slice(3,7).map(menuItem)},
+          {type:'group', label:t('System Management', '系统管理'), children:navigation.slice(7).map(menuItem)},
+        ]} />
     </Layout.Sider>
     <Layout>
       <Layout.Header className="topbar"><span><ApiOutlined /> {t('Data Engineering', '数据工程')}</span><Space>{utilityPages.map(([key, label]) =>
@@ -159,7 +172,9 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
           <ModelPricing t={t} />
           <BudgetEditor path="/budget/default" t={t} />
         </Space>}
-        {current && <Requirements key={page} projects={projects} chinese={chinese} initialTab={current[3]} />}
+        {current && (current[3] === 'selection' || current[3] === 'design' || current[3] === 'code' || current[3] === 'tests'
+          ? <Development key={page} projects={projects} stage={current[3]} t={t} />
+          : <Requirements key={page} projects={projects} chinese={chinese} initialTab={current[3]} />)}
       </Layout.Content>
     </Layout>
     <Modal forceRender open={editor !== null} title={editor === 'new' ? t('New project', '新建项目') : t('Edit project', '编辑项目')}

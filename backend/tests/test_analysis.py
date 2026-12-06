@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app.analysis import Gateway, GatewayError
+from app.analysis import Findings, Gateway, GatewayError, analysis_messages
 
 
 def test_gateway_checks_fields_and_source_and_retries(monkeypatch):
@@ -108,3 +108,40 @@ def test_gateway_checks_fields_and_source_and_retries(monkeypatch):
     finding.update(module="quality", risk_level="HIGH", category="PERFORMANCE", detail=None)
     results, _ = gateway.analyze(sections, tables, {})
     assert results[0]["category"] == "DATA_ENGINEERING"
+
+
+def test_json_wrapper_and_trailing_separators_preserve_strings():
+    from app.analysis import parse_model_output
+
+    assert parse_model_output('```json\n{"requirements": ["text ,} \\"quoted\\"",],}\n```') == {
+        "requirements": ['text ,} "quoted"'],
+    }
+    with pytest.raises(json.JSONDecodeError):
+        parse_model_output('{"requirements": [')
+    with pytest.raises(json.JSONDecodeError):
+        parse_model_output('{"requirements": [,]}')
+    with pytest.raises(json.JSONDecodeError):
+        parse_model_output('extra prose {"requirements": []}')
+
+
+def test_requirement_prompt_keeps_full_and_scoped_evidence_contract():
+    sections = [{"id": "report:1:1", "text": "退款更新原交易日报，日报按用户和日期汇总。"}]
+    tables = [{"name": "transactions", "columns": [{"name": "updated_at"}]}]
+    context = {"confirmed_rules": [{"id": "rule-1", "rule": "只统计已支付交易"}],
+               "answers": [{"question": "退款归属", "answer": "原交易日期"}]}
+    full_system, full_user = analysis_messages(sections, tables, context)
+    assert json.loads(full_user) == {"sections": sections, "metadata": tables, "context": context}
+    full_prompt, full_schema = full_system.split("\nJSON schema:\n", 1)
+    assert json.loads(full_schema) == Findings.model_json_schema()
+    assert "cardinality" in full_prompt and "business status transitions" in full_prompt
+    assert "affected records" in full_prompt
+    assert "same grain, filters and time semantics" in " ".join(full_prompt.split())
+    assert "Keep unresolved decisions unconfirmed" in full_prompt
+
+    scoped_context = {**context, "target": {"module": "processing"}, "preview_only": True}
+    scoped_system, scoped_user = analysis_messages(sections, tables, scoped_context)
+    scoped_prompt, scoped_schema = scoped_system.split("\nJSON schema:\n", 1)
+    assert scoped_schema == full_schema and scoped_prompt.startswith(full_prompt)
+    assert "exactly one finding" in scoped_prompt
+    assert "preserve unrelated evidence and approved rules" in scoped_prompt
+    assert json.loads(scoped_user) == {"sections": sections, "metadata": tables, "context": scoped_context}

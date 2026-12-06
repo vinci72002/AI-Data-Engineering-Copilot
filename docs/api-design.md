@@ -21,3 +21,8 @@ Under `/api/projects/{project_id}`, `/sources` lists active inputs and exposes t
 `/requirements/analysis` queues analysis. `/requirements/run/{id}/retry` retries a failed run. `/requirements/{kind}` and version endpoints list requirements, questions, runs and baselines. `/requirements/reviews` accepts transactional batch reviews. `/requirements/question/{id}` resolves a question and `/requirements/baselines` locks a snapshot. `/requirements/workflow/status` reports the active workflow state. `/api/llm` reports configuration readiness and `/api/llm/test` tests the server-configured provider.
 
 Phase 2.5 governs paid LLM requests through the preflight and explicit execution confirmation routes. The direct analysis, retry and paid connection-test routes require a plan and return HTTP 428. See the [AI cost control design](ai-cost-control-design.md).
+
+
+## Phase 3.0
+
+Under `/api/projects/{project_id}/development`, GET lists the four stages and their blockers. PUT `/{stage}` saves a draft with an expected version. POST `/{stage}/confirm` records reviewer confirmation. GET `/{stage}/versions` lists immutable revisions. GET `/code/versions/{version}/archive` exports a saved ZIP. POST `/{stage}/generate` returns 409 when prerequisites are missing and 501 after the prerequisites pass in this release.
