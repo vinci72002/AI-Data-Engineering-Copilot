@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from .canonical import AcceptanceItem, Detail, Module, TargetTable, declared_relationships, decision_type, module_for, normalize_relationships, project_components, question_key, source_issues, specification, specification_markdown, table_errors, target_tables
 from .models import RequirementArtifact
+from .phases import AnalysisStageRead
 from .projects import find_project, get_session
 from .schemas import utc_timestamp
 from .sources import active_sources
@@ -31,7 +32,7 @@ class ArtifactRead(BaseModel):
 
     @field_serializer("payload")
     def omit_run_context(self, payload):
-        return {key: value for key, value in payload.items() if key != "graph_input"} if self.kind == "run" else payload
+        return {key: value for key, value in payload.items() if key not in {"graph_input", "stage_context"}} if self.kind == "run" else payload
 
 
 def records(db, project_id, kind, artifact_id=None):
@@ -58,6 +59,15 @@ def active_requirements(db, project_id, *, include_superseded=False):
     rows = latest(db, project_id, "requirement")
     if include_superseded:
         return rows
+    phase_runs = [row for row in latest(db, project_id, "run") if row.payload.get("analysis_stage")]
+    if phase_runs:
+        effective = {}
+        for run in sorted(phase_runs, key=lambda row: row.created_at):
+            if run.payload["state"] == "PHASE_COMPLETED":
+                effective[run.payload["analysis_stage"]] = run.payload["result_run_id"]
+        if effective:
+            return [row for row in rows if row.payload.get("analysis_run_id") in effective.values()
+                    or row.payload.get("origin") == "HUMAN_SUPPLEMENT"]
     successful = [run for run in latest(db, project_id, "run") if run.payload["state"] == "HUMAN_REVIEW_PENDING"]
     full = max((run for run in successful if not run.payload.get("request", {}).get("requirement_id")),
                key=lambda run: run.created_at, default=None)
@@ -203,8 +213,9 @@ def classified_questions(db, project_id):
             item["inputs"] == inputs and not any(source_issues(item, tables)) for item in linked)
         payload = {**row.payload, "decision_type": category,
                    "module": module_for(linked[0]) if linked else "risks",
+                   **({"phase_module":linked[0]["phase_module"]} if linked and linked[0].get("phase_module") else {}),
                    "requirement_ids": sorted(set().union(*(linked_ids(item.payload) for item, _ in group)) & requirements.keys()),
-                   "blocking": not retired and category != "TECHNICAL" and any(
+                   "blocking": not retired and (category != "TECHNICAL" or any(item.payload.get("explicit_blocking") for item, _ in group)) and any(
                        item.payload["blocking"] and item.payload["resolution_status"] == "OPEN" for item, _ in group),
                    "resolution_status": "SUPERSEDED" if retired else
                        "OPEN" if any(item.payload["resolution_status"] == "OPEN" for item, _ in group) else "REMOVED" if all(item.payload["resolution_status"] == "REMOVED" for item, _ in group) else "RESOLVED",
@@ -229,15 +240,27 @@ def preview_specification(project_id: UUID, db: Session = Depends(get_session)):
     return {"modules": grouped, "markdown": specification_markdown(project.name, grouped, questions)}
 
 
+@router.get("/analysis-stages", response_model=list[AnalysisStageRead])
+def analysis_stages(project_id: UUID, db: Session = Depends(get_session)):
+    from .phases import stage_views
+
+    return stage_views(db, find_project(db, project_id), active_sources(db, project_id))
+
+
 @router.get("/development-input")
 def development_input(project_id: UUID, db: Session = Depends(get_session)):
     project = find_project(db, project_id)
+    from .phases import check_admission
+
+    phase_versions = check_admission(analysis_stages(project_id, db))
     snapshots = latest(db, project_id, "baseline")
     if not snapshots:
         raise HTTPException(409, "Confirm the analysis before starting downstream development")
     current = {str(row.artifact_id):row.version for row in active_requirements(db, project_id)}
     sources = {f"{row.source_id}:{row.version}" for row in active_sources(db, project_id)}
     snapshot = max(snapshots, key=lambda row: row.created_at)
+    if snapshot.payload.get("stage_versions", {}) != phase_versions:
+        raise HTTPException(409, "请审核并确认当前阶段结果后再进入研发。")
     pinned = {f"{row['source_id']}:{row['version']}" for row in snapshot.payload["sources"]}
     if (snapshot.payload.get("reviewed_versions") != current or pinned != sources
             or snapshot.payload.get("project_version", project.version) != project.version):
@@ -254,10 +277,12 @@ def list_artifacts(project_id: UUID, kind: Kind, include_superseded: bool = Fals
     if kind == "question":
         return [row for row, _ in classified_questions(db, project_id)]
     if kind == "requirement":
+        stage_states = {row["stage"]: row["state"] for row in analysis_stages(project_id, db)}
         result = active_requirements(db, project_id, include_superseded=include_superseded)
         inputs, tables = current_metadata(db, project_id)
         return [ArtifactRead.model_validate(row).model_copy(update={
-            "payload": projected_requirement(row.payload, inputs, tables, row.artifact_id),
+            "payload": {**projected_requirement(row.payload, inputs, tables, row.artifact_id),
+                        **({"stage_state":stage_states.get(row.payload["analysis_stage"])} if row.payload.get("analysis_stage") else {})},
         }) for row in result]
     return latest(db, project_id, kind)
 
@@ -568,6 +593,8 @@ def decide_proposal(project_id: UUID, artifact_id: UUID, body: ProposalDecision,
             payload = {**row.payload, **draft, "finding": draft, "review_status": "APPROVED",
                        "human_detail": draft.get("detail"), "reviewer": body.reviewer,
                        "document_id": draft["source_reference"].split(":")[0]}
+            if run.payload.get("output_language"):
+                payload["output_language"] = run.payload["output_language"]
             staged = append(db, project_id, "requirement", payload, row)
             db.flush()
             scope = [candidate for candidate in active_requirements(db, project_id)
@@ -594,6 +621,19 @@ def decide_proposal(project_id: UUID, artifact_id: UUID, body: ProposalDecision,
     return updated
 
 
+def phase_module_index(rows):
+    from .phases import CANONICAL
+
+    index = {module: [] for module in CANONICAL}
+    for row in rows:
+        module = row["payload"].get("phase_module")
+        if module in index:
+            index[module].append(row["artifact_id"])
+        if module == "target_data_models":
+            index["business_rules"].append(row["artifact_id"])
+    return index
+
+
 @router.post("/review-completion", response_model=ArtifactRead, status_code=201)
 @router.post("/baselines", response_model=ArtifactRead, status_code=201, deprecated=True)
 def lock_baseline(project_id: UUID, approval: BaselineApproval, db: Session = Depends(get_session)):
@@ -601,6 +641,9 @@ def lock_baseline(project_id: UUID, approval: BaselineApproval, db: Session = De
         project = find_project(db, project_id, lock=True)
         sources = active_sources(db, project_id)
         inputs = versions(sources)
+        from .phases import check_admission
+
+        phase_versions = check_admission(analysis_stages(project_id, db))
         requirements = active_requirements(db, project_id)
         questions = [row for row, _ in classified_questions(db, project_id)]
         runs = latest(db, project_id, "run")
@@ -630,7 +673,7 @@ def lock_baseline(project_id: UUID, approval: BaselineApproval, db: Session = De
         deferred = snapshot([row for row in questions if not row.payload["blocking"]
                              and row.payload["resolution_status"] == "OPEN"])
         for previous in latest(db, project_id, "baseline"):
-            if (previous.payload.get("reviewed_versions") == reviewed and previous.payload["questions"] == resolved
+            if (previous.payload.get("stage_versions", {}) == phase_versions and previous.payload.get("reviewed_versions") == reviewed and previous.payload["questions"] == resolved
                     and previous.payload.get("project_version", project.version) == project.version
                     and previous.payload.get("deferred_questions", []) == deferred):
                 return previous
@@ -648,6 +691,7 @@ def lock_baseline(project_id: UUID, approval: BaselineApproval, db: Session = De
         baseline = append(db, project_id, "baseline", {
             "approver": approval.approver, "state": "BASELINE_LOCKED", "review_completed": True,
             "reviewed_versions": reviewed,
+            **({"stage_versions": phase_versions, "analysis_modules": phase_module_index(approved)} if phase_versions else {}),
             "project_version": project.version,
             "run_ids": [str(row.artifact_id) for row in runs if row.payload["state"] == "HUMAN_REVIEW_PENDING"],
             "sources": [{"source_id": str(row.source_id), "version": row.version, "kind": row.kind} for row in sources],

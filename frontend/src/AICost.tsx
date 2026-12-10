@@ -25,8 +25,8 @@ async function ai<T>(path: string, method = 'GET', body?: object): Promise<T> {
   return data
 }
 
-export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarted, draftScope = 'full', fixedContext = false }: {
-  project: string; context: object; t: Translate; onExecuted: () => void; onStarted?: (runId: string) => void; draftScope?: string; fixedContext?: boolean
+export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarted, draftScope = 'full', fixedContext = false, initialEstimate = false }: {
+  project: string; context: object; t: Translate; onExecuted: () => void; onStarted?: (runId: string) => void; draftScope?: string; fixedContext?: boolean; initialEstimate?: boolean
 }) {
   const prefix = `/projects/${project}`
   const [options, setOptions] = useState<Price[]>([])
@@ -40,7 +40,7 @@ export function AIExecutionCostPanel({ project, context, t, onExecuted, onStarte
   const [execution, setExecution] = useState<Plan>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [enabled, setEnabled] = useState(false)
+  const [enabled, setEnabled] = useState(initialEstimate)
   const signature = JSON.stringify(context)
   const contextScope = fixedContext ? 'focused' : scope
   const planKey = JSON.stringify([prefix, signature, model, thinking, contextScope, attempts, output])

@@ -22,6 +22,7 @@ from .models import RequirementArtifact
 from .projects import find_project
 from .review import active_requirements, append, generated_summary, get_record, latest, versions
 from .sources import active_sources
+from . import phases
 from .selection import Alternative, Choice, Issue, Route, SelectionOutput, Technology, selection_messages, validate_output
 
 
@@ -84,7 +85,7 @@ def graph_for(gateway, checkpointer, sessions=None):
     graph.add_node("analyze", analyze)
     graph.add_node("human_review", human_review)
     graph.add_edge(START, "analyze")
-    graph.add_conditional_edges("analyze", lambda state: END if state["error"] or state.get("selection") else "human_review")
+    graph.add_conditional_edges("analyze", lambda state: END if state["error"] or state.get("selection") or state.get("context", {}).get("analysis_stage") else "human_review")
     graph.add_edge("human_review", END)
     return graph.compile(checkpointer=checkpointer)
 
@@ -108,6 +109,7 @@ def publish_selection(db, run, output, project_row):
             "stage": "selection", "state": "PENDING_CONFIRMATION", "content": content.model_dump(),
             "analysis_version_id": run.payload["analysis_version_id"],
             "analysis_version": run.payload["analysis_version"], "upstream_id": None, "upstream_version": None,
+            **({"output_language": run.payload["output_language"]} if run.payload.get("output_language") else {}),
             **({"manual_technologies": previous.payload["manual_technologies"]}
                if previous and previous.payload.get("manual_technologies") else {}),
         }, previous)
@@ -124,8 +126,11 @@ def publish(db, run, output, project_row):
         return publish_selection(db, run, output, project_row)
 
     project = run.project_id
+    phase = run.payload.get("analysis_stage")
     target = run.payload["request"].get("requirement_id")
     prior_rows = latest(db, project, "requirement") if target else active_requirements(db, project)
+    if phase:
+        prior_rows = []
     duplicate_summaries = not target and sum(generated_summary(finding) for finding in output["result"]) > 1
     successful = not output["error"] and not duplicate_summaries and (not target or len(output["result"]) == 1)
     error = output["error"] or ("" if successful else "Single requirement analysis must return one finding")
@@ -141,6 +146,21 @@ def publish(db, run, output, project_row):
     if project_row.deleted_at:
         successful = False
         error = "Project deleted before publication"
+    phase_result = {}
+    if successful and phase:
+        digest = phases.fingerprint(output["result"])
+        previous = max((row for row in latest(db, project, "run")
+                        if row.payload.get("analysis_stage") == phase and row.payload["state"] == "PHASE_COMPLETED"),
+                       key=lambda row: row.created_at, default=None)
+        if previous and previous.payload["result_digest"] == digest and all(
+                previous.payload[key] == run.payload[key] for key in ("inputs", "project_version", "dependencies")):
+            settle(db, run.payload["plan_id"], output, "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS")
+            append(db, project, "run", {**run.payload, **{key: previous.payload[key] for key in
+                   ("result_run_id", "result_digest", "stage_context")}, "state":"PHASE_COMPLETED",
+                   "calls":output["calls"], "error":""}, run)
+            return
+        phase_result = {"result_run_id": str(run.artifact_id), "result_digest": digest,
+                        "stage_context": phases.compact_previous(output["result"])}
     if successful and target and run.payload["request"].get("preview_only"):
         prior = get_record(db, project, "requirement", UUID(target))
         finding = output["result"][0]
@@ -182,13 +202,14 @@ def publish(db, run, output, project_row):
                               and row.payload["review_status"] != "REJECTED"), prior)
             if prior:
                 matched.add(prior.artifact_id)
-                if prior.payload.get("finding") == finding and prior.payload["inputs"] == run.payload["inputs"]:
+                if prior.payload.get("finding") == finding and prior.payload["inputs"] == run.payload["inputs"] and prior.payload.get("output_language") == run.payload.get("output_language"):
                     if not target:
                         append(db, project, "requirement", {**prior.payload, "analysis_run_id": str(run.artifact_id)}, prior)
                     continue
             payload = {
                 **(prior.payload if prior else {}),
                 **finding, "finding": finding,
+                **({"output_language": run.payload["output_language"]} if run.payload.get("output_language") else {}),
                 "inputs": run.payload["inputs"], "review_status": "PENDING_REVIEW",
                 "document_id": str(UUID(finding["source_reference"].split(":")[0])),
                 "module": module_for(finding),
@@ -196,6 +217,7 @@ def publish(db, run, output, project_row):
                                 {**run.payload["request"], "project_description": project_row.description}.items()
                                 if key != "requirement_id" and value},
                 "analysis_run_id": str(run.artifact_id),
+                **({"analysis_stage": phase} if phase else {}),
             }
             if prior and prior.payload.get("human_detail") is not None:
                 payload["detail"] = prior.payload["human_detail"]
@@ -207,7 +229,7 @@ def publish(db, run, output, project_row):
             for question in dict.fromkeys(finding["open_questions"]):
                 if not question.strip():
                     continue
-                existing = next((row for row in latest(db, project, "question")
+                existing = None if phase else next((row for row in latest(db, project, "question")
                                  if row.payload.get("decision_type", "BUSINESS") == category
                                  and question_key(row.payload["question"]) == question_key(question)), None)
                 if existing is not None:
@@ -226,21 +248,23 @@ def publish(db, run, output, project_row):
                         "reason": finding["evidence_status"], "business_impact": detail.get("impact") or finding["ai_interpretation"],
                         "decision_type": category, "recommendation": detail.get("recommendation", ""),
                         "suggested_options": detail.get("suggested_options", []), "risk_level": finding["risk_level"],
-                        "blocking": category != "TECHNICAL" and (finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT"),
+                        "blocking": finding.get("blocking", category != "TECHNICAL" and (finding["priority"] == "HIGH" or finding["evidence_status"] != "EXPLICIT")),
+                        **({"issue_id":finding["issue_id"], "related_modules":finding["related_modules"], "explicit_blocking":True}
+                           if phase == 4 else {}),
                         "owner": "", "answer": "", "resolution_status": "OPEN",
                     })
                     db.flush()
     if plan:
         status = "FAILED" if not successful else "CACHE_HIT" if plan.payload.get("cache_source") else "SUCCESS"
         settle(db, run.payload["plan_id"], {**output, "error": error}, status)
-    if successful:
+    if successful and not phase:
         append(db, project, "run", {**run.payload, "state": "ANALYSIS_COMPLETED",
                                       "calls": output["calls"]}, run)
         db.flush()
         run = get_record(db, project, "run", run.artifact_id)
     truncated = any(call.get("finish_reason") == "length" for call in output["calls"])
-    state = "HUMAN_REVIEW_PENDING" if successful else "TRUNCATED" if truncated else "FAILED"
-    append(db, project, "run", {**run.payload, "state": state,
+    state = ("PHASE_COMPLETED" if phase else "HUMAN_REVIEW_PENDING") if successful else "TRUNCATED" if truncated else "FAILED"
+    append(db, project, "run", {**run.payload, **phase_result, "state": state,
                                  "calls": output["calls"], "error": error}, run)
 
 
@@ -283,6 +307,8 @@ def process_project(sessions, graph, project_id):
             run = append(db, project_id, "run", {**run.payload, "state": "ANALYSIS_RUNNING"}, run)
     if run and run.payload.get("operation") == "selection":
         config["configurable"]["thread_id"] += ":selection"
+    if run and run.payload.get("analysis_stage"):
+        config["configurable"]["thread_id"] += f':stage-{run.payload["analysis_stage"]}'
     checkpoint = graph.get_state(config)
     if run is None:
         if baseline and checkpoint.next == ("human_review",) and checkpoint.values.get("run_id") in baseline.payload["run_ids"]:

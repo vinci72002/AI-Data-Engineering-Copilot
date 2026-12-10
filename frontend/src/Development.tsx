@@ -15,7 +15,7 @@ type Revision = {
   content: { stage: Stage; files?: CodeFile[]; technology?: Technology | null; [key: string]: CodeFile[] | Technology | string | null | undefined }
 }
 type StageView = { stage: Stage; state: State; blocker: Blocker | null; analysis_version_id: string | null; revision: Revision | null
-  generation_available: boolean; generation_error?: string; inherited_constraints: string[]; evidence_labels: Record<string,string>
+  generation_available: boolean; generation_error?: string; blocker_detail?: string; inherited_constraints: string[]; evidence_labels: Record<string,string>
   inherited_environment?: Technology['environment']; confirmed_schedule?: string[]; analysis_version?: number }
 type Translate = (en: string, zh: string) => string
 
@@ -176,7 +176,7 @@ function DevelopmentStage({ project, stage, t }: { project: string; stage: Stage
           {displayed?.version && `V${displayed.version} · `}{t(labels[shownState][0],labels[shownState][1])}
         </Typography.Text>}
       </div>
-      {view.blocker && <Alert showIcon type="warning" message={t(blockers[view.blocker][0], blockers[view.blocker][1])} />}
+      {view.blocker && <Alert showIcon type="warning" message={view.blocker_detail || t(blockers[view.blocker][0], blockers[view.blocker][1])} />}
       {view.state === 'STALE' && !savedAffected.length && <Alert showIcon type="warning"
         message={t('Upstream input changed. Review this artifact and save a new draft when the prerequisites are confirmed.',
           '上游版本已变化。前置条件确认后，请检查当前成果并保存为新草稿。')} />}
@@ -262,7 +262,7 @@ function DevelopmentStage({ project, stage, t }: { project: string; stage: Stage
       {stage === 'selection' && !archived && showReassessment && view.generation_available && (dirty
         ? <Typography.Text type="secondary">{t('Save the current edits before reassessing.', '请先保存当前修改，再重新评估。')}</Typography.Text>
         : <AIExecutionCostPanel project={project} draftScope="selection" t={t} fixedContext
-            context={{ operation:'selection', language:t('en','zh'), selection_version:view.revision?.version ?? 0 }}
+            context={{ operation:'selection', selection_version:view.revision?.version ?? 0 }}
             onStarted={() => setView(current => current && {...current,state:'GENERATING'})}
             onExecuted={() => { void load().then(populate).catch(reason => setError(reason.message)) }} />)}
       {stage === 'selection' && !archived && <Drawer open={reviewBlockers} onClose={() => setReviewBlockers(false)}

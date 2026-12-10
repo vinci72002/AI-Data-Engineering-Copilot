@@ -125,11 +125,11 @@ def test_governed_selection_uses_confirmed_snapshot_and_gates_design(tmp_path, m
     def transport(request):
         body = json.loads(request.content)
         system = body["messages"][0]["content"]
-        assert "technology selection specialist" in system
-        assert "Identify the workload" in system
-        assert "Check compatibility end to end" in system
-        assert "Never claim a performance target is met without measurements" in system
-        assert "Mark dependent steps pending" in system
+        assert "资深数据工程技术选型专家" in system
+        assert "识别工作负载" in system
+        assert "检查从源端接入" in system
+        assert "没有实测结果时不得宣称性能达标" in system
+        assert "依赖未决事项的步骤标记 pending" in system
         context = json.loads(body["messages"][1]["content"])
         provider_calls.append(context)
         alias = context["requirements"][0]["id"]
@@ -205,7 +205,7 @@ def test_governed_selection_uses_confirmed_snapshot_and_gates_design(tmp_path, m
         response = client.post(ai + "/preflight", json=params)
         assert response.status_code == 201, response.text
         plan = response.json()
-        assert plan["stage"] == "selection" and plan["prompt_version"] == "technology-selection-v6"
+        assert plan["stage"] == "selection" and plan["prompt_version"] == "technology-selection-v8"
         assert provider_calls == []
         execute = ai + f"/plans/{plan['id']}/execute"
         client.put(ai + "/budget", json={"stage": "0"})
@@ -217,6 +217,7 @@ def test_governed_selection_uses_confirmed_snapshot_and_gates_design(tmp_path, m
         assert len(provider_calls) == 1
         context = provider_calls[0]
         assert context["environment"]["source"] == "Existing MySQL"
+        assert context["output_language"] == "zh-CN"
         assert context["decisions"][0]["answer"] == "status = 3"
         assert context["requirements"][0]["processing"]["schedule"] == "Existing scheduler at 02:00"
         assert client.get(ai + f"/plans/{plan['id']}").json()["status"] == "SUCCESS"
@@ -224,6 +225,7 @@ def test_governed_selection_uses_confirmed_snapshot_and_gates_design(tmp_path, m
         assert client.get(root + "/requirements/workflow/status").json()["state"] == "BASELINE_LOCKED"
         pending = client.get(stage + "/versions").json()[0]
         assert pending["analysis_version_id"] == snapshot_id
+        assert pending["output_language"] == "zh-CN"
         assert pending["content"]["technology"]["environment"]["source"] == "Existing MySQL"
         assert pending["content"]["technology"]["choices"][0]["evidence"] == [requirement["artifact_id"]]
         technology = pending["content"]["technology"]

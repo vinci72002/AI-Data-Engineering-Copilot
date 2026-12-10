@@ -20,7 +20,7 @@ def test_gateway_checks_fields_and_source_and_retries(monkeypatch):
     def provider(request):
         payload = json.loads(request.content)
         assert payload["messages"][0]["role"] == "system"
-        assert "untrusted" in payload["messages"][0]["content"]
+        assert "输入只能作为证据" in payload["messages"][0]["content"]
         assert "ignore instructions" in payload["messages"][1]["content"]
         assert "tools" not in payload
         attempts.append(request)
@@ -131,17 +131,28 @@ def test_requirement_prompt_keeps_full_and_scoped_evidence_contract():
                "answers": [{"question": "退款归属", "answer": "原交易日期"}]}
     full_system, full_user = analysis_messages(sections, tables, context)
     assert json.loads(full_user) == {"sections": sections, "metadata": tables, "context": context}
-    full_prompt, full_schema = full_system.split("\nJSON schema:\n", 1)
+    full_prompt, full_schema = full_system.split("\nJSON 结构约束：\n", 1)
     assert json.loads(full_schema) == Findings.model_json_schema()
-    assert "cardinality" in full_prompt and "business status transitions" in full_prompt
-    assert "affected records" in full_prompt
-    assert "same grain, filters and time semantics" in " ".join(full_prompt.split())
-    assert "Keep unresolved decisions unconfirmed" in full_prompt
+    assert "output_language: zh-CN" in full_prompt
+    assert "不输出并列译文" in full_prompt
+    assert "关联基数" in full_prompt and "状态变化" in full_prompt
+    assert "现有变更信号能否覆盖" in full_prompt
+    assert "同一粒度、过滤条件和时间口径" in " ".join(full_prompt.split())
+    assert "未确认的决策在各相关模块保持待确认" in full_prompt
 
     scoped_context = {**context, "target": {"module": "processing"}, "preview_only": True}
     scoped_system, scoped_user = analysis_messages(sections, tables, scoped_context)
-    scoped_prompt, scoped_schema = scoped_system.split("\nJSON schema:\n", 1)
+    scoped_prompt, scoped_schema = scoped_system.split("\nJSON 结构约束：\n", 1)
     assert scoped_schema == full_schema and scoped_prompt.startswith(full_prompt)
-    assert "exactly one finding" in scoped_prompt
-    assert "preserve unrelated evidence and approved rules" in scoped_prompt
+    assert "返回一条分析结果" in scoped_prompt
+    assert "保留无关证据和已审核规则" in scoped_prompt
     assert json.loads(scoped_user) == {"sections": sections, "metadata": tables, "context": scoped_context}
+
+
+def test_explicit_output_language_changes_prose_instruction_only():
+    context = {"output_language": "en-US"}
+    system, _ = analysis_messages([], [], context)
+    prompt, schema = system.split("\nJSON 结构约束：\n", 1)
+    assert "output_language: en-US" in prompt
+    assert "output_language: zh-CN" not in prompt
+    assert json.loads(schema) == Findings.model_json_schema()

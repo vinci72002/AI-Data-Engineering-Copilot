@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from .projects import find_project, get_session
 from .review import append, development_input, latest, records
+from .analysis import OutputLanguage
 from .schemas import utc_timestamp
 from .selection import DIMENSIONS, LEGACY_GROUPS, Technology, metadata_context, selection_context
 
@@ -114,6 +115,7 @@ class Revision(BaseModel):
     upstream_id: UUID | None = None
     upstream_version: int | None = None
     reviewer: str | None = None
+    output_language: OutputLanguage | None = None
     reassessment_dimensions: list[str] = Field(default_factory=list)
     content: ArtifactContent
 
@@ -128,6 +130,7 @@ class StageView(BaseModel):
     generation_available: bool = False
     revision: Revision | None
     generation_error: str | None = None
+    blocker_detail: str | None = None
     inherited_constraints: list[str] = Field(default_factory=list)
     evidence_labels: dict[str, str] = Field(default_factory=dict)
     inherited_environment: dict[str, str] = Field(default_factory=dict)
@@ -152,12 +155,15 @@ def stage_rows(db, project_id):
 
 def stage_views(db, project_id):
     find_project(db, project_id)
+    blocker_detail = None
     try:
         confirmed = development_input(project_id, db)
     except HTTPException as error:
         if error.status_code != 409:
             raise
         confirmed = None
+        if isinstance(error.detail, str) and error.detail.startswith(("请完成", "请审核")):
+            blocker_detail = error.detail
     analysis = confirmed["analysis_version_id"] if confirmed else None
     rows = stage_rows(db, project_id)
     selection_run = max((run for run in latest(db, project_id, "run")
@@ -184,7 +190,7 @@ def stage_views(db, project_id):
         schedule = []
         if stage == "selection" and confirmed:
             metadata = metadata_context(db, project_id, confirmed)
-            context = selection_context(confirmed, {}, "en", metadata)
+            context = selection_context(confirmed, {}, "zh-CN", metadata)
             for item in context["requirements"]:
                 inherited.extend(item["constraints"].values())
                 inherited.extend(value for key, value in item.get("overview", {}).items()
@@ -219,7 +225,7 @@ def stage_views(db, project_id):
         views[stage] = StageView(stage=stage, state=state, blocker=blocker,
                                  analysis_version_id=analysis, revision=revision,
                                  generation_available=stage == "selection" and not blocker,
-                                 generation_error=generation_error, inherited_constraints=list(dict.fromkeys(inherited)),
+                                 generation_error=generation_error, blocker_detail=blocker_detail, inherited_constraints=list(dict.fromkeys(inherited)),
                                  evidence_labels=evidence_labels, inherited_environment=inherited_environment,
                                  confirmed_schedule=list(dict.fromkeys(schedule)),
                                  analysis_version=confirmed["version"] if confirmed else None)
@@ -229,7 +235,7 @@ def stage_views(db, project_id):
 def require_ready(views, stage):
     blocker = views[stage].blocker
     if blocker:
-        raise HTTPException(409, blocker)
+        raise HTTPException(409, views[stage].blocker_detail or blocker)
 
 
 @router.get("", response_model=list[StageView])
@@ -238,7 +244,7 @@ def read_stages(project_id: UUID, db: Session = Depends(get_session)):
 
 
 @router.get("/selection/preview", response_model=SelectionPreview)
-def preview_selection(project_id: UUID, language: Literal["en", "zh"] = "en", db: Session = Depends(get_session)):
+def preview_selection(project_id: UUID, language: Literal["en", "zh"] = "zh", db: Session = Depends(get_session)):
     snapshot = development_input(project_id, db)
     rows = [row["payload"] for row in snapshot["requirements"]]
     details = [row.get("detail") or {} for row in rows]
@@ -346,6 +352,8 @@ def save_draft(project_id: UUID, stage: Stage, body: Draft, db: Session = Depend
                 "analysis_version_id":str(confirmed["analysis_version_id"]), "analysis_version":confirmed["version"],
                 "upstream_id":str(parent.revision.id) if parent else None,
                 "upstream_version":parent.revision.version if parent else None}
+        if existing and existing.payload.get("output_language"):
+            data["output_language"] = existing.payload["output_language"]
         if affected:
             data["reassessment_dimensions"] = sorted(affected)
         if manual_technologies:

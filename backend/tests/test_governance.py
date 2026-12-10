@@ -59,6 +59,10 @@ def test_preflight_authorization_budget_and_context(workspace):
     root = f"/api/ai/projects/{project}"
     plan = client.post(root + "/preflight", json={}).json()
     assert plan["status"] == "PREFLIGHT"
+    assert plan["output_language"] == "zh-CN"
+    english = client.post(root + "/preflight", json={"output_language": "en-US"}).json()
+    assert english["output_language"] == "en-US"
+    assert english["context_digest"] != plan["context_digest"]
     assert calls == []
     execute = root + f"/plans/{plan['id']}/execute"
     assert client.post(execute, json={}).status_code == 422

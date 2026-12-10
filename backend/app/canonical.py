@@ -101,7 +101,8 @@ class Detail(BaseModel):
 
     quality_checks: list[AcceptanceItem] | None = Field(default=None, max_length=100)
     business_summary: BusinessSummary | None = None
-    overview: dict[Literal["objective", "scope", "scale", "performance", "environment", "processing_mode"], str] = Field(default_factory=dict)
+    overview: dict[Literal["objective", "scope", "scale", "performance", "environment", "processing_mode", "freshness", "security", "reliability",
+                           "retention", "monitoring", "cost"], str] = Field(default_factory=dict)
     processing: dict[Literal["full", "incremental", "deduplication", "idempotency", "backfill", "late_data", "schedule", "timezone", "recovery"], str] = Field(default_factory=dict)
     common_rules: dict[str, str] = Field(default_factory=dict)
     target_tables: list[TargetTable] = Field(default_factory=list, max_length=50)

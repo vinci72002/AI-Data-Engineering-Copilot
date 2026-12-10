@@ -16,7 +16,7 @@ type Finding = {
   title: string; source_reference: string; source_text: string; ai_interpretation: string
   review_status: string; evidence_status: string; category: string; risk_level: string
   human_interpretation?: string; revised_interpretation?: string; business_rule?: string; acceptance_criteria: string[]
-  operation?: string
+  operation?: string; analysis_stage?: number; phase_module?: string; stage_state?: string
   proposal?: { requirement_id: string; version: number; before: Record<string, unknown>; after: Record<string, unknown> }
   follow_up_stage?: string; analysis_status?: string
   request?: { requirement_id?: string | null }; state?: string; error?: string; question?: string; answer?: string; resolution_status?: string
@@ -27,6 +27,12 @@ type Finding = {
   origin?: string; markdown?: string; owner?: string; missing_fields?: string[]; ambiguous_fields?: string[]
 }
 
+type AnalysisStage = {stage:number; state:'PENDING'|'RUNNING'|'COMPLETED'|'FAILED'|'STALE'; reason?:string; error?:string
+  run_id?:string; result_run_id?:string; total_cost:string
+  usage?:{charged:string; usage_based_cost?:string; request_count:number; duration_ms:number
+    usage?:{prompt_tokens?:number; completion_tokens?:number}}}
+const stageLabels = ['基础需求分析','核心业务建模','处理与质量分析','综合审查']
+const stageStatus = {PENDING:'待分析', RUNNING:'分析中', COMPLETED:'分析完成', FAILED:'分析失败', STALE:'已失效'}
 type Artifact = { artifact_id: string; created_at?: string; version: number; payload: Finding }
 
 async function request<T>(url: string, method = 'GET', data?: unknown): Promise<T> {
@@ -34,9 +40,9 @@ async function request<T>(url: string, method = 'GET', data?: unknown): Promise<
   const response = await fetch(url, {
     method, headers: data && !multipart ? { 'Content-Type': 'application/json' } : undefined,
     body: multipart ? data : data ? JSON.stringify(data) : undefined,
-  })
+  }).catch(() => { throw Error('无法连接服务。请检查本地前端和后端是否正在运行。') })
   if (!response.ok) {
-    const error = await response.json()
+    const error = await response.json().catch(() => ({detail: `请求失败（HTTP ${response.status}）`}))
     const detail = error.detail
     throw Error(typeof detail === 'string' ? detail
       : Array.isArray(detail) && detail.every(item => typeof item === 'string') ? detail.join('\n')
@@ -126,7 +132,8 @@ function ProjectRequirements({ project, initialTab, t }: {
   const [baseline, setBaseline] = useState<Artifact>()
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [workflowState, setWorkflowState] = useState('')
-  const [startedRun, setStartedRun] = useState<string>()
+  const [stages, setStages] = useState<AnalysisStage[]>([])
+  const [selectedStage, selectStage] = useState<number>()
   const draftKey = `copilot:analysis:${project}`
   const [savedTab, setTab] = useSessionDraft(`${draftKey}:tab:${initialTab}:decision-workbench`, initialTab === 'review' ? 'questions' : initialTab)
   const allowedTabs = initialTab === 'documents' ? ['documents', 'metadata']
@@ -143,8 +150,9 @@ function ProjectRequirements({ project, initialTab, t }: {
       request<Source[]>(sourceUrl), request<Artifact[]>(records + '/requirement'),
       request<Artifact[]>(records + '/question'), request<Artifact[]>(records + '/run'),
       request<Artifact[]>(records + '/baseline'), request<{ state: string }>(records + '/workflow/status'),
+      request<AnalysisStage[]>(records + '/analysis-stages'),
     ])
-    setSources(result[0]); setRequirements(result[1]); setQuestions(result[2]); setRuns(result[3]); setBaselines(result[4]); setWorkflowState(result[5].state)
+    setSources(result[0]); setRequirements(result[1]); setQuestions(result[2]); setRuns(result[3]); setBaselines(result[4]); setWorkflowState(result[5].state); setStages(result[6])
   }
 
   useEffect(() => {
@@ -166,14 +174,11 @@ function ProjectRequirements({ project, initialTab, t }: {
     (!filter || JSON.stringify(item).toLowerCase().includes(filter.toLowerCase()))
     && (!category || category === item.category) && (!reviewStatus || reviewStatus === item.review_status)
     && (!risk || risk === item.risk_level))
-  const latestFull = runs.filter(row => row.payload.operation !== 'selection' && !row.payload.request?.requirement_id)
-    .sort((a,b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0]
-  const analysisRun = startedRun ? runs.find(row => row.artifact_id === startedRun) : latestFull
-  const analysisPending = (!!startedRun && !analysisRun) || ['QUEUED','ANALYSIS_RUNNING','ANALYSIS_COMPLETED'].includes(analysisRun?.payload.state ?? '')
-  const analysisFailed = ['FAILED','TRUNCATED'].includes(analysisRun?.payload.state ?? '')
-  const clearAnalysis = analysisPending || analysisFailed
-  const analysisRows = clearAnalysis ? [] : requirements
-  const analysisQuestions = clearAnalysis ? [] : questions.filter(row => row.payload.resolution_status === 'OPEN')
+  const analysisRows = requirements
+  const analysisQuestions = questions.filter(row => row.payload.resolution_status === 'OPEN')
+  const activeStage = stages.find(row => row.stage === selectedStage)
+  const pendingStages = stages.filter(row => row.state !== 'COMPLETED')
+  const usingStages = stages.some(row => row.run_id)
   const openQuestions = questions.filter(row => row.payload.resolution_status === 'OPEN')
   const questionLinks = Object.fromEntries(requirements.map(row => [row.artifact_id,
     questions.filter(item => item.payload.requirement_ids?.includes(row.artifact_id)).map(item => item.artifact_id)]))
@@ -261,14 +266,14 @@ function ProjectRequirements({ project, initialTab, t }: {
           {['BUSINESS', 'DATA_ENGINEERING', 'RISK'].map(value => <Tag key={value}>{value} {analysisRows.filter(row => row.payload.category === value).length}</Tag>)}
           <Tag>{workflowState}</Tag>
         </Space>
-        <AIExecutionCostPanel project={project} context={{}} t={t} onExecuted={() => void refresh()}
-          onStarted={id => { setStartedRun(id); setHistorySelection(''); void refresh() }} />
-        {analysisPending && <Alert type="info" showIcon message={t('Analysis in progress', '正在分析，等待新结果')} />}
-        {analysisFailed && startedRun && <Alert type="error" showIcon message={analysisRun?.payload.error || t('Analysis failed', '分析失败')} />}
-        {analysisFailed && !startedRun && <Alert type="info" showIcon message={t(
-          'No results from the latest analysis. See Workflow History for details.',
-          '最近一次分析没有生成结果，可在「工作流历史」查看详情。',
-        )} />}
+        <div>{4 - pendingStages.length}/4 阶段完成 · 累计结算费用 USD {stages.reduce((total,row) => total + Number(row.total_cost),0).toFixed(6)}</div>
+        {activeStage && <Card size="small" title={`阶段 ${activeStage.stage} · ${stageLabels[activeStage.stage - 1]}`}>
+          {!!activeStage.result_run_id && <Alert type="info" message="重新分析成功并改变结果时，下游阶段需要重新执行。" />}
+          {activeStage.reason ? <Alert type="warning" message={activeStage.reason} /> :
+            <AIExecutionCostPanel key={activeStage.stage} project={project} context={{analysis_stage:activeStage.stage}}
+              draftScope={`requirements-stage-${activeStage.stage}`} fixedContext initialEstimate t={t}
+              onStarted={() => void refresh()} onExecuted={() => void refresh()} />}
+        </Card>}
         <Space wrap>
           <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder={t('Filter requirements', '搜索需求')} />
           <Select allowClear style={{ width: 160 }} value={category} onChange={setCategory} placeholder={t('Category', '类别')}
@@ -278,9 +283,25 @@ function ProjectRequirements({ project, initialTab, t }: {
           <Select allowClear style={{ width: 120 }} value={risk} onChange={setRisk} placeholder={t('Risk', '风险')}
             options={['LOW', 'MEDIUM', 'HIGH'].map(value => ({ value }))} />
         </Space>
-        <RequirementModules acceptanceReferences={acceptanceReferences} rows={clearAnalysis ? [] : filtered} questionLinks={questionLinks} questionTitles={Object.fromEntries(questions.map(row => [row.artifact_id, row.payload.question ?? row.artifact_id]))} metadata={clearAnalysis ? [] : metadata} t={t}
+        <RequirementModules acceptanceReferences={acceptanceReferences} rows={filtered} questionLinks={questionLinks} questionTitles={Object.fromEntries(questions.map(row => [row.artifact_id, row.payload.question ?? row.artifact_id]))} metadata={metadata} t={t}
           onOpen={row => showHistory(`${records}/requirement/${row.artifact_id}/versions`)}
           disabled={busy}
+          phaseHeader={stage => {
+            const state = stages.find(item => item.stage === stage)
+            return <div style={{whiteSpace:'normal'}}>
+              <div>{stage}. {stageLabels[stage-1]}</div>
+              <Space wrap><small>{state ? stageStatus[state.state] : '加载中'}</small>
+                <Button size="small" disabled={!state || !!state.reason || stages.some(row => row.state === 'RUNNING')}
+                  onClick={event => { event.stopPropagation(); selectStage(stage) }}>{state?.result_run_id ? '重新分析' : '开始分析'}</Button>
+              </Space>
+              {state?.reason && <small style={{display:'block'}}>{state.reason}</small>}
+              {state?.error && <small style={{display:'block',color:'#a32828'}}>{state.error}</small>}
+              {state?.usage && <small style={{display:'block'}}>
+                {state.usage.duration_ms}ms · Token {state.usage.usage?.prompt_tokens ?? '—'}/{state.usage.usage?.completion_tokens ?? '—'}
+                {' · '}USD {state.usage.usage_based_cost ?? '待核算'} · {state.usage.request_count} 次
+              </small>}
+            </div>
+          }}
           overallConfirmed={workflowState === 'BASELINE_LOCKED'}
           onSaveTables={(row, target_tables: TargetTable[]) => void act(() => request(
             `${records}/requirement/${row.artifact_id}/target-tables`, 'PUT',
@@ -335,7 +356,7 @@ function ProjectRequirements({ project, initialTab, t }: {
           ).join('\n'))}>{t('Export Markdown', '导出 Markdown')}</Button>
         </Space>
         {questions.filter(row => row.payload.resolution_status !== 'SUPERSEDED' && (!blocking || row.payload.blocking) && (!risk || row.payload.risk_level === risk)
-          && (!questionType || row.payload.decision_type === questionType) && (!questionModule || row.payload.module === questionModule)
+          && (!questionType || row.payload.decision_type === questionType) && (!questionModule || row.payload.phase_module === questionModule || modules.some(item => item[0] === questionModule && item[4] === row.payload.module))
           && (!questionStatus || row.payload.resolution_status === questionStatus)).map(row =>
           <Card size="small" key={row.artifact_id} title={row.payload.question}>
             <p>{row.payload.reason} · {row.payload.business_impact}</p>
@@ -378,7 +399,8 @@ function ProjectRequirements({ project, initialTab, t }: {
                 <Space direction="vertical" style={{ width: '100%' }}>
         {workflowState === 'BASELINE_LOCKED' && <Alert type="success" showIcon
           message={t('Analysis confirmed. The saved version is available to development.', '分析已整体确认，研发模块可使用已保存的版本。')} />}
-        <Button disabled={busy || workflowState === 'BASELINE_LOCKED' || !requirements.some(row => row.payload.review_status !== 'REJECTED')
+        {usingStages && !!pendingStages.length && <Alert type="warning" message={`请先完成分析阶段：${pendingStages.map(row => row.stage).join('、')}`} />}
+        <Button disabled={busy || (usingStages && !!pendingStages.length) || workflowState === 'BASELINE_LOCKED' || !requirements.some(row => row.payload.review_status !== 'REJECTED')
           || openQuestions.some(row => row.payload.blocking)}
           onClick={() => void act(() => request(records + '/review-completion', 'POST', {
           overall: true, requirement_versions: Object.fromEntries(requirements.map(row => [row.artifact_id, row.version])),

@@ -1,6 +1,6 @@
 # AI Data Engineering Copilot
 
-A data engineering workbench for requirements, human review, design, code and validation. Phase 1 implements persistent project management. The dashboard and project table read directly from PostgreSQL through FastAPI. Users can create, edit and delete projects, change their status, and view revision snapshots. English is the default interface and the language preference is stored in the browser.
+A data engineering workbench for requirements, human review, design, code and validation. Phase 1 implements persistent project management. The dashboard and project table read directly from PostgreSQL through FastAPI. Users can create, edit and delete projects, change their status, and view revision snapshots. The interface currently defaults to zh-CN. English UI resources remain in the code for future use. Generated content has one authoritative version and new AI revisions record their output language. The AI preflight accepts an optional `output_language` (`zh-CN` by default, `en-US` available for future use). A future translation cache can key derived views by artifact ID, revision and target language, leaving the original and its review status authoritative.
 
 ## Start with Docker Compose
 

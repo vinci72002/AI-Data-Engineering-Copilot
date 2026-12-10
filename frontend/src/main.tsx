@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   App as AntApp, Alert, Button, Card, ConfigProvider, Drawer, Form, Input, InputNumber, Layout,
-  Menu, Modal, Popconfirm, Segmented, Select, Space, Statistic, Table, Tag, Typography,
+  Menu, Modal, Popconfirm, Select, Space, Statistic, Table, Tag, Typography,
 } from 'antd'
 import enUS from 'antd/locale/en_US'
 import zhCN from 'antd/locale/zh_CN'
@@ -32,7 +32,7 @@ const navigation = [
 const utilityPages = [['Dashboard', '仪表盘'], ['Projects', '项目'], ['Settings', '设置']] as const
 const statusColor: Record<Status, string> = { DRAFT: 'default', ACTIVE: 'cyan', ARCHIVED: 'purple' }
 
-function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (value: boolean) => void }) {
+function Workbench({ chinese }: { chinese: boolean }) {
   const t = (english: string, chineseText: string) => chinese ? chineseText : english
   const { message } = AntApp.useApp()
   const [page, setPage] = useState('Dashboard')
@@ -103,8 +103,7 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
   const showProjects = page === 'Projects' || page === 'Dashboard'
   const current = navigation.find(([, key]) => key === page)
   const utility = utilityPages.find(([key]) => key === page)
-  const language = <Segmented value={chinese ? '中文' : 'English'} options={['English', '中文']}
-    onChange={value => setChinese(value === '中文')} />
+
 
   function menuItem([Icon, key, label]: typeof navigation[number]) {
     return { key, icon: <Icon aria-hidden="true" />, label:t(key,label) }
@@ -124,7 +123,7 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
     </Layout.Sider>
     <Layout>
       <Layout.Header className="topbar"><span><ApiOutlined /> {t('Data Engineering', '数据工程')}</span><Space>{utilityPages.map(([key, label]) =>
-        <Button key={key} type={page === key ? 'primary' : 'text'} onClick={() => setPage(key)}>{t(key, label)}</Button>)}{language}</Space></Layout.Header>
+        <Button key={key} type={page === key ? 'primary' : 'text'} onClick={() => setPage(key)}>{t(key, label)}</Button>)}</Space></Layout.Header>
       <Layout.Content className="content">
         <div className="page-heading">
           <div><Typography.Title level={1}>{current ? t(current[1], current[2]) : utility ? t(utility[0], utility[1]) : page}</Typography.Title>
@@ -167,7 +166,6 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
           </Card>
         </>}
         {page === 'Settings' && <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-          <Card title={t('Interface language', '界面语言')}>{language}</Card>
           <LLMSettings chinese={chinese} />
           <ModelPricing t={t} />
           <BudgetEditor path="/budget/default" t={t} />
@@ -207,18 +205,15 @@ function Workbench({ chinese, setChinese }: { chinese: boolean; setChinese: (val
 }
 
 function Root() {
-  const [chinese, setChinese] = useState(() => localStorage.getItem('copilot-language') === 'zh')
-  function changeLanguage(value: boolean) {
-    localStorage.setItem('copilot-language', value ? 'zh' : 'en')
-    setChinese(value)
-  }
-  useEffect(() => { document.documentElement.lang = chinese ? 'zh-CN' : 'en' }, [chinese])
+  const locale: string = 'zh-CN'
+  const chinese = locale === 'zh-CN'
+  useEffect(() => { document.documentElement.lang = locale }, [locale])
   return <ConfigProvider locale={chinese ? zhCN : enUS} theme={{
     token: { colorPrimary: '#126d65', borderRadius: 8, fontSize: 14 },
     components: { Layout: { siderBg: '#12293a', bodyBg: '#f2f6f8' }, Menu: {
       darkItemBg: '#12293a', darkItemSelectedBg: '#18534f', darkItemColor: '#c5d5df',
     } },
-  }}><AntApp><Workbench chinese={chinese} setChinese={changeLanguage} /></AntApp></ConfigProvider>
+  }}><AntApp><Workbench chinese={chinese} /></AntApp></ConfigProvider>
 }
 
 createRoot(document.getElementById('root')!).render(<React.StrictMode><Root /></React.StrictMode>)

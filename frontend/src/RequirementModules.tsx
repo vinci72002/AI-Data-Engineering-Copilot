@@ -5,12 +5,14 @@ import { Alert, Button, Card, Descriptions, Drawer, Input, Menu, Popconfirm, Pro
 
 type Translate = (en: string, zh: string) => string
 export const modules = [
-  ['overview', 'Business Overview', '业务概要'],
-  ['sources', 'Data Sources & Relationships', '数据源与关联'],
-  ['calculation', 'Target Data & Calculation Rules', '目标数据与计算规则'],
-  ['processing', 'Data Processing & Scheduling', '数据处理与调度'],
-  ['quality', 'Data Quality & Acceptance', '数据质量与验收'],
-  ['risks', 'Risks & Clarifications', '风险与待确认事项'],
+  ['business_overview', 'Business Overview', '业务概要', 1, 'overview'],
+  ['data_sources', 'Data Sources', '数据来源与关联', 1, 'sources'],
+  ['target_data_models', 'Target Data Models', '目标数据模型', 2, 'calculation'],
+  ['business_rules', 'Business Rules and Mappings', '业务规则与字段映射', 2, 'calculation'],
+  ['data_processing', 'Data Processing', '数据处理与调度', 3, 'processing'],
+  ['quality_and_acceptance', 'Quality and Acceptance', '数据质量与验收', 3, 'quality'],
+  ['non_functional_requirements', 'Non-functional Requirements', '非功能性需求', 3, 'nonfunctional'],
+  ['risks_and_open_questions', 'Risks and Open Questions', '风险与待确认事项', 4, 'risks'],
 ] as const
 type Calculation = { id?: string; review_status?: string; ai_suggestion?: boolean; target: string; meaning?: string; sources: string[]; transformation: string; data_type: string
   formula?: string; filters?: string; time_basis?: string; source_type?: string; rule_ids?: string[]; dependency_ids?: string[] }
@@ -30,7 +32,7 @@ export type Detail = {
 }
 export type Metadata = { name: string; database?: string | null; columns: { name: string; type: string; primary_key?: boolean; meaning?: string; enum_values?: string[] }[] }
 type Item = { artifact_id: string; version: number; payload: {
-  title: string; module?: string; ai_interpretation: string; business_rule?: string; review_status: string;
+  title: string; module?: string; phase_module?: string; stage_state?: string; ai_interpretation: string; business_rule?: string; review_status: string;
   source_reference?: string; source_text?: string; risk_level?: string; open_questions?: string[]; evidence_status: string; target_fields?: string[]; supplements?: Record<string, string>; detail?: Detail;
   acceptance_items?: AcceptanceItem[]; acceptance_criteria: string[]; clarification_answers?: Record<string, string>;
 } }
@@ -60,29 +62,38 @@ function Diagram({ edges }: { edges: NonNullable<Detail['relationships']> }) {
   return <div style={{ maxWidth: 640 }} dangerouslySetInnerHTML={{ __html: svg }} />
 }
 
-export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, onApprove, disabled, questionLinks = {}, questionTitles = {}, onSaveTables, onAddTable, onSaveAcceptance, onAddAcceptance, acceptanceReferences, overallConfirmed = false }: {
+export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, onApprove, disabled, questionLinks = {}, questionTitles = {}, onSaveTables, onAddTable, onSaveAcceptance, onAddAcceptance, acceptanceReferences, overallConfirmed = false, phaseHeader }: {
   rows: T[]; metadata: Metadata[]; t: Translate; onOpen: (row: T) => void
   onApprove?: (rows: T[]) => void; disabled?: boolean; questionLinks?: Record<string, string[]>; questionTitles?: Record<string, string>
   onSaveTables?: (row: T, tables: TargetTable[]) => void; onAddTable?: (table: TargetTable) => void
   onSaveAcceptance?: (changes: {row:T; items:AcceptanceItem[]}[]) => void
   onAddAcceptance?: (item:AcceptanceItem) => void
   overallConfirmed?: boolean
+  phaseHeader?: (stage: number) => React.ReactNode
   acceptanceReferences?: AcceptanceReference[]
 }) {
-  const [module, setModule] = useState<string>('overview')
+  const [selectedModule, setModule] = useState<string>('business_overview')
   const [selection, setSelection] = useState<string[]>([])
-  const current = rows.filter(row => (row.payload.module ?? 'overview') === module)
+  const title = modules.find(item => item[0] === selectedModule)!
+  const module = title[4]
+  const current = rows.filter(({payload}) => {
+    if (module === 'nonfunctional') return payload.phase_module === selectedModule || (!payload.phase_module && !!payload.detail?.overview)
+    if (module === 'processing' && payload.phase_module === 'non_functional_requirements') return false
+    return (payload.module ?? 'overview') === module
+  })
   const summaries = current.filter(row => row.payload.detail?.business_summary)
   const overviewItems = onApprove || !summaries.length ? current : summaries
   const approved = (items: T[]) => items.filter(row => row.payload.review_status === 'APPROVED').length
   const pending = current.filter(row => ['PENDING_REVIEW', 'NEEDS_CLARIFICATION'].includes(row.payload.review_status))
-  const title = modules.find(item => item[0] === module)!
   const edges = [...new Map(current.flatMap(row => row.payload.detail?.relationships ?? []).map(edge =>
     [JSON.stringify([edge.source, edge.target, edge.condition.trim()]), edge])).values()]
   const missing = t('To confirm', '待确认')
   return <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 240px) minmax(0, 1fr)', gap: 12, width: '100%' }}>
-    <Menu mode="inline" selectedKeys={[module]} onClick={({ key }) => { setModule(key); setSelection([]) }}
-      items={modules.map(([key, en, zh]) => ({ key, label: t(en, zh) }))} />
+    <Menu mode="inline" selectedKeys={[selectedModule]} onClick={({ key }) => { setModule(key); setSelection([]) }}
+      items={[1,2,3,4].map(stage => ({ key:`phase-${stage}`, type:'group' as const,
+        label:phaseHeader?.(stage) ?? `${t('Stage','阶段')} ${stage}`,
+        children:modules.filter(item => item[3] === stage).map(([key,en,zh]) => ({key,label:t(en,zh)})),
+      }))} />
     <Card size="small" title={t(title[1], title[2])}>
       <Space direction="vertical" style={{ width: '100%' }}>
         {onApprove && module !== 'quality' && <>
@@ -116,7 +127,18 @@ export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, 
           ]} />
           {!!edges.length && <Diagram edges={edges} />}
         </>}
-        {module === 'calculation' && <CalculationPanel rows={current} t={t} onOpen={onOpen}
+        {current.some(row => row.payload.stage_state && row.payload.stage_state !== 'COMPLETED') &&
+          <Alert type="warning" message={t('Previous stage results. They are currently unavailable for development.', '以下为上次阶段结果，当前不能用于研发。')} />}
+        {selectedModule === 'target_data_models' && <Table size="small" pagination={false} rowKey="id"
+          dataSource={current.flatMap(row => (row.payload.detail?.target_tables ?? []).filter(table => table.name)
+            .map(table => ({...table, onOpen:() => onOpen(row)})))}
+          columns={[
+            {title:t('Target table','目标表'),dataIndex:'name',render:(name, row) => <Button type="link" onClick={row.onOpen}>{name}</Button>},
+            {title:t('Grain','统计粒度'),dataIndex:'grain'},
+            {title:t('Unique key','业务唯一键'),render:(_,row) => row.unique_key?.join('、')},
+            {title:t('Fields','字段'),render:(_,row) => row.mappings.map(field => [field.target,field.data_type,field.meaning].filter(Boolean).join(' ')).join('；')},
+          ]} />}
+        {selectedModule === 'business_rules' && <CalculationPanel rows={current} t={t} onOpen={onOpen}
           onApprove={onApprove} disabled={disabled} questionLinks={questionLinks} questionTitles={questionTitles} onSaveTables={onSaveTables} onAddTable={onAddTable} overallConfirmed={overallConfirmed} />}
         {module === 'overview' && (overviewItems.length ? overviewItems.map(row => {
           const detail = row.payload.detail
@@ -187,6 +209,12 @@ export function RequirementModules<T extends Item>({ rows, metadata, t, onOpen, 
               <div style={{ marginTop: 6 }}>{row.payload.ai_interpretation}</div>
             </> }},
           ]} />}
+        {module === 'nonfunctional' && <Table size="small" pagination={false} rowKey="id"
+          dataSource={current.flatMap(row => Object.entries(row.payload.detail?.overview ?? {})
+            .filter(([key]) => ['scale','performance','freshness','security','reliability','retention','monitoring','cost','environment'].includes(key))
+            .map(([key,value]) => ({id:`${row.artifact_id}:${key}`,key,value})))}
+          columns={[{title:t('Constraint','约束'),dataIndex:'key'},
+            {title:t('Requirement','要求'),dataIndex:'value',render:value => value === 'UNSPECIFIED' ? t('Unspecified','未明确') : value}]} />}
         {module === 'quality' && <AcceptanceChecklist rows={current} t={t} disabled={disabled}
           references={acceptanceReferences} save={onSaveAcceptance} add={onAddAcceptance} />}
       </Space>

@@ -14,11 +14,13 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .analysis import PROMPT_VERSION, GatewayError, analysis_messages
+from .analysis import DEFAULT_OUTPUT_LANGUAGE, PROMPT_VERSION, GatewayError, OutputLanguage, analysis_messages
 from .development import stage_rows
 from .models import AIConfiguration, AIExecutionPlan, AIUsageEvent
 from .projects import find_project, get_session
-from .review import AnalysisRequest, append, build_context, development_input, latest
+from .review import AnalysisRequest, append, build_context, development_input, get_record, latest
+from . import phases
+from .sources import active_sources
 from .selection import Environment, metadata_context, selection_context, selection_messages
 from . import selection
 from .schemas import utc_timestamp
@@ -68,7 +70,9 @@ class Price(BaseModel):
 
 class Preflight(AnalysisRequest):
     operation: Literal["requirements", "selection"] = "requirements"
-    language: Literal["en", "zh"] = "en"
+    language: Literal["en", "zh"] | None = None
+    output_language: OutputLanguage | None = None
+    analysis_stage: int | None = Field(default=None, ge=1, le=4)
     selection_version: int | None = Field(default=None, ge=0)
     model: str | None = Field(default=None, max_length=100)
     thinking: Literal["disabled", "enabled", "provider_default"] = "disabled"
@@ -164,6 +168,10 @@ def build_plan(db, project, body):
     if body.thinking != "provider_default" and (provider != "deepseek" or not price["thinking_supported"]):
         raise HTTPException(422, "Selected provider or model does not support explicit thinking mode")
     stage = body.operation
+    phase = body.analysis_stage
+    if phase and (stage != "requirements" or body.requirement_id or body.preview_only):
+        raise HTTPException(422, "Stage analysis cannot be combined with selection or a scoped proposal")
+    output_language = body.output_language or ("en-US" if body.language == "en" else DEFAULT_OUTPUT_LANGUAGE)
     prompt_version, schema, validator = PROMPT_VERSION, SCHEMA, VALIDATOR
     if stage == "selection":
         snapshot = development_input(project.id, db)
@@ -173,7 +181,7 @@ def build_plan(db, project, body):
             raise HTTPException(409, "Selection draft changed. Reload before generating.")
         technology = current.payload["content"].get("technology") if current else None
         environment = Environment.model_validate((technology or {}).get("environment", {})).model_dump()
-        context = selection_context(snapshot, environment, body.language, metadata_context(db, project.id, snapshot))
+        context = selection_context(snapshot, environment, output_language, metadata_context(db, project.id, snapshot))
         affected = current.payload.get("reassessment_dimensions", []) if current else []
         manual = current.payload.get("manual_technologies", {}) if current else {}
         if technology and (affected or manual):
@@ -194,6 +202,30 @@ def build_plan(db, project, body):
             raise HTTPException(413, "Selection context exceeds 250,000 characters")
     else:
         graph_input, inputs, options = build_context(db, project, AnalysisRequest.model_validate(body.model_dump()), body.scope)
+        if phase:
+            stage = f"requirements_stage_{phase}"
+            output_language = DEFAULT_OUTPUT_LANGUAGE
+            states = phases.stage_views(db, project, active_sources(db, project.id))
+            if states[phase - 1]["reason"]:
+                raise HTTPException(409, states[phase - 1]["reason"])
+            dependencies = [row["result_run_id"] for row in states[:phase - 1]]
+            previous = [item for identifier in dependencies if identifier for item in get_record(
+                db, project.id, "run", UUID(identifier),
+            ).payload["stage_context"]]
+            context = graph_input["context"]
+            context["analysis_stage"] = phase
+            context["previous_results"] = previous
+            if phase > 1:
+                searchable = json.dumps([graph_input["sections"], previous], ensure_ascii=False).casefold()
+                import re
+
+                names = set(re.findall(r"[a-z_][a-z_0-9]*", searchable))
+                related = [table for table in graph_input["tables"] if table["name"].casefold() in names]
+                if related:
+                    graph_input["tables"] = related
+            inputs.update(analysis_stage=phase, dependencies=dependencies, project_version=project.version)
+            prompt_version, schema, validator = f"{phases.VERSION}-s{phase}", "stage-findings-v1", "stage-evidence-v1"
+        graph_input["context"]["output_language"] = output_language
         messages = analysis_messages(**graph_input)
     breakdown = {"prompt": len(messages[0].encode()), **{
         key: len(json.dumps(value, ensure_ascii=False).encode()) for key, value in graph_input.items()
@@ -209,13 +241,13 @@ def build_plan(db, project, body):
     cache_inputs = {key: val for key, val in inputs.items() if key != "selection_version"}
     key = digest([messages, cache_inputs, provider, endpoint, model, body.thinking, body.max_output, prompt_version, schema, validator])
     cached = next((row for row in plans_for(db, project.id) if row.payload["context_digest"] == key
-                   and row.status == "SUCCESS" and row.result and row.result.get("findings")), None)
+                   and row.status == "SUCCESS" and row.result and row.result.get("valid_output")), None)
     if cached:
         reserve = D(0)
     return {
-        "operation": "Technology Selection" if stage == "selection" else
+        "operation": f"Requirement Stage {phase}" if phase else "Technology Selection" if stage == "selection" else
                      "Requirement Re-analysis" if body.requirement_id else "Requirement Analysis",
-        "stage": stage, "provider": provider, "endpoint": endpoint, "model": model, "thinking": body.thinking,
+        "stage": stage, "output_language": output_language, "provider": provider, "endpoint": endpoint, "model": model, "thinking": body.thinking,
         "context_digest": key, "prompt_version": prompt_version, "schema_version": schema, "validator_version": validator,
         "request": options, "inputs": inputs["sources"], "artifact_versions": inputs, "graph_input": graph_input, "scope": body.scope,
         "settings": body.model_dump(mode="json"), "price": price, "pricing_version": price["version"],
@@ -261,7 +293,8 @@ def execute(project_id: UUID, plan_id: UUID, body: Confirm, request: Request, db
         if any(row.payload["state"] in {"QUEUED", "ANALYSIS_RUNNING"} for row in latest(db, project_id, "run")):
             raise HTTPException(409, "An analysis is already in progress")
         selection_run = ({**current["artifact_versions"], "operation": "selection"} if current["stage"] == "selection" else {})
-        run = append(db, project_id, "run", {**selection_run, "state": "QUEUED", "inputs": current["inputs"],
+        phase_run = {key: current["artifact_versions"][key] for key in ("analysis_stage", "dependencies", "project_version")} if current["settings"].get("analysis_stage") else {}
+        run = append(db, project_id, "run", {**selection_run, **phase_run, "state": "QUEUED", "output_language": current["output_language"], "inputs": current["inputs"],
                      "request": current["request"], "graph_input": current["graph_input"],
                      "thread_id": str(project_id), "plan_id": str(plan.id)})
         plan.run_id = run.artifact_id
